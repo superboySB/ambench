@@ -14,7 +14,7 @@ import numpy as np
 
 from . import PROFILES, PROMPTS
 from .env import Environment
-from .policy import OpenPIPlayer, Player, PressMotion, VisualServo
+from .policy import OpenPIPlayer, Player, PressMotion, ScenePlayer, VisualServo
 from .recording import Recorder
 
 DEFAULT = "PressButton-Am-UAQuad-Abs-PID-Direct-v0"
@@ -22,6 +22,8 @@ DEFAULT = "PressButton-Am-UAQuad-Abs-PID-Direct-v0"
 
 def make_player(args: argparse.Namespace) -> Player:
     policy = None
+    if getattr(args, "scene_jepa", None):
+        return ScenePlayer(args.scene_jepa)
     if args.servo:
         policy = VisualServo(args.servo)
     elif args.motion:
@@ -133,10 +135,11 @@ def main() -> None:
     modes.add_argument("--hold", action="store_true", help="Hold the initial pose with open fingers")
     modes.add_argument("--servo", type=Path)
     modes.add_argument("--motion", type=Path)
+    modes.add_argument("--scene-jepa", type=Path, help="Plan from a calibrated reset RGB-D image")
     modes.add_argument(
         "--pretrained", action="store_true", help="Use the high-accuracy INTACT UAQuad PressButton bundle"
     )
-    modes.add_argument("--checkpoint", help="Local ACT/DP checkpoint or HTTP policy URL")
+    modes.add_argument("--checkpoint", help="Local ACT/DP/JEPA checkpoint or HTTP policy URL")
     parser.add_argument("--ensemble-with", type=Path, help="Average plans with a second compatible local checkpoint")
     parser.add_argument(
         "--max-target-distance", type=float, help="Limit position setpoints from measured pose in metres"
@@ -175,8 +178,12 @@ def main() -> None:
         parser.error("Recording requires --out")
     if args.command == "play" and (args.tracking or args.video):
         parser.error("Use eval for tracking and video. For interactive demos use play --out DIR.")
-    if args.command == "matrix" and any((args.checkpoint, args.servo, args.motion, args.openpi)):
+    if args.command == "matrix" and any((args.checkpoint, args.servo, args.motion, args.scene_jepa, args.openpi)):
         parser.error("A single policy cannot serve all action layouts. Use eval --task with a compatible policy.")
+    if args.scene_jepa and (
+        args.research_state or args.research_visuals or args.visual_randomization or args.robot_meshes
+    ):
+        parser.error("--scene-jepa uses the native calibrated scene and tool frames")
     if args.detector and not (args.motion or args.servo):
         parser.error("--detector requires a visual servo or goal-conditioned motion policy")
     if args.low_level and not args.motion:
@@ -248,7 +255,7 @@ def main() -> None:
     )
     print(json.dumps(summary))
     if args.out:
-        checkpoint = args.servo or args.motion or args.checkpoint
+        checkpoint = args.servo or args.motion or args.scene_jepa or args.checkpoint
         if checkpoint and Path(checkpoint).is_file():
             summary["sha256"] = hashlib.sha256(Path(checkpoint).read_bytes()).hexdigest()
         if args.ensemble_with:

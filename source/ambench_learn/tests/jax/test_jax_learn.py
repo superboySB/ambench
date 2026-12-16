@@ -230,7 +230,14 @@ def test_lerobot_parquet(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
 
 @pytest.mark.parametrize(
     ("family", "dim", "size", "visual_plan", "history"),
-    [("dp", 8, 16, False, False), ("act", 12, 0, False, False), ("dp", 12, 16, True, False), ("dp", 8, 16, True, True)],
+    [
+        ("dp", 8, 16, False, False),
+        ("act", 12, 0, False, False),
+        ("dp", 12, 16, True, False),
+        ("dp", 8, 16, True, True),
+        ("jepa", 8, 16, True, True),
+        ("jepa", 12, 16, True, False),
+    ],
 )
 def test_train_reload_and_replan(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, family: str, dim: int, size: int, visual_plan: bool, history: bool
@@ -266,7 +273,7 @@ def test_train_reload_and_replan(
         "--inference-steps",
         "3",
     ]
-    if visual_plan:
+    if visual_plan and family != "jepa":
         cli.append("--visual-plan")
     if history:
         cli.extend(["--command-history", "--color-jitter", "--state-noise", "0.12"])

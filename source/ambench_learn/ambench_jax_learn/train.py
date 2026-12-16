@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Train ACT or Diffusion Policy on canonical demonstrations using JAX."""
+"""Train ACT, Diffusion Policy or wrist JEPA from canonical demonstrations using JAX."""
 
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ import optax
 from flax.traverse_util import flatten_dict
 
 from .data import Windows
-from .models import ACT, Config, Diffusion, loss
+from .models import ACT, Config, Diffusion, WristJEPA, loss
 
 
 def normalize(data: Windows, end: int, policy: str) -> dict[str, np.ndarray]:
@@ -29,7 +29,7 @@ def normalize(data: Windows, end: int, policy: str) -> dict[str, np.ndarray]:
         "obs_mean": obs.mean(axis=0, dtype=np.float64).astype(np.float32),
         "obs_scale": obs.std(axis=0).clip(min=1e-4),
     }
-    if policy == "dp":
+    if policy in ("dp", "jepa"):
         lo, hi = target.min(0), target.max(0)
         stats.update(target_mean=(hi + lo) / 2, target_scale=((hi - lo) / 2).clip(min=1e-6))
     else:
@@ -89,6 +89,7 @@ def train(args: argparse.Namespace) -> None:
         args.horizon,
         command_history=args.command_history,
         sample_stride=args.sample_stride,
+        world_actions=args.world_actions,
     )
     cfg = Config(
         policy=args.policy,
@@ -100,8 +101,10 @@ def train(args: argparse.Namespace) -> None:
         stride=args.stride,
         inference_steps=args.inference_steps,
         kl_weight=args.kl_weight,
-        visual_plan=args.visual_plan,
+        visual_plan=args.visual_plan or args.policy == "jepa",
         command_history=args.command_history,
+        wrist_contrast=args.wrist_contrast,
+        world_actions=args.world_actions,
     )
     n_episodes = len(data.episode_ends)
     train_count = args.train_episodes if args.train_episodes is not None else max(1, int(0.8 * n_episodes))
@@ -114,6 +117,10 @@ def train(args: argparse.Namespace) -> None:
     if steps < 1:
         raise ValueError("Specify at least one training step")
     stats = normalize(data, end, cfg.policy)
+    if cfg.wrist_contrast:
+        # A nearly fixed aperture in one dataset can differ by centimetres
+        # between hands. Avoid making this a dominant feature after transfer.
+        stats["obs_scale"][cfg.dim - 1] = max(stats["obs_scale"][cfg.dim - 1], 0.02)
     if cfg.command_history:
         # Suppress amplification of nearly constant quaternion components.
         for start in (0, cfg.dim):
@@ -127,6 +134,11 @@ def train(args: argparse.Namespace) -> None:
         delta = np.repeat(data.endpoints, np.diff(np.r_[0, data.episode_ends]), axis=0) - data.obs[:, -1, :3]
         endpoint = delta / delta[:end].std(0).clip(min=0.01)
         digest.update(data.endpoints.tobytes())
+    if cfg.policy == "jepa":
+        # Future states are labels only. Use the current-observation training statistics.
+        future = (data.future - stats["obs_mean"][:3]) / stats["obs_scale"][:3]
+        endpoint = np.column_stack([endpoint, future])
+        digest.update(data.future.tobytes())
     for array in (data.rgb, data.obs, data.frames, data.target, data.mask, data.episode_ends):
         digest.update(array.tobytes() if array.size == 0 else memoryview(np.ascontiguousarray(array)))
     run = {
@@ -148,6 +160,10 @@ def train(args: argparse.Namespace) -> None:
         run["model"].pop("visual_plan")
     if not cfg.command_history:
         run["model"].pop("command_history")
+    if not cfg.wrist_contrast:
+        run["model"].pop("wrist_contrast")
+    if not cfg.world_actions:
+        run["model"].pop("world_actions")
     if args.color_jitter:
         run["color_jitter"] = True
     if args.state_noise:
@@ -160,9 +176,11 @@ def train(args: argparse.Namespace) -> None:
         return obs[index], data.rgb[data.frames[index]], target[index], data.mask[index], auxiliary
 
     key, init = jax.random.split(jax.random.PRNGKey(args.seed))
-    state0, rgb0, target0, mask0, _ = batch(np.array([0]))
+    state0, rgb0, target0, mask0, auxiliary0 = batch(np.array([0]))
     if cfg.policy == "act":
         weights = ACT(cfg).init({"params": init, "sample": key}, state0, rgb0, target0, mask0)
+    elif cfg.policy == "jepa":
+        weights = WristJEPA(cfg).init(init, state0, rgb0, auxiliary0[:, 3:], target0)
     else:
         weights = Diffusion(cfg).init(init, state0, rgb0, target0, jnp.zeros((1,)))
     warmup = min(2000, steps // 10)
@@ -192,12 +210,13 @@ def train(args: argparse.Namespace) -> None:
             subkey, image_key = jax.random.split(subkey)
             inputs = (inputs[0], jitter_rgb(inputs[1], image_key), *inputs[2:])
         if args.state_noise:
-            # Perturb normalized measurements only. Elapsed time and issued
-            # commands are known exactly, even when tracking is imperfect.
+            # Preserve elapsed time. World-space plans also learn to recover
+            # from a drifted previous position command.
             subkey, state_key = jax.random.split(subkey)
-            measured = inputs[0][..., : cfg.dim]
+            count = cfg.dim + 3 if cfg.world_actions else cfg.dim
+            measured = inputs[0][..., :count]
             noise = args.state_noise * jax.random.normal(state_key, measured.shape)
-            inputs = (inputs[0].at[..., : cfg.dim].add(noise), *inputs[1:])
+            inputs = (inputs[0].at[..., :count].add(noise), *inputs[1:])
 
         def objective(weights: dict) -> jax.Array:
             values = loss(weights, cfg, *inputs[:4], subkey, training=True, endpoint=inputs[4])
@@ -206,7 +225,7 @@ def train(args: argparse.Namespace) -> None:
         value, grad = jax.value_and_grad(objective)(params)
         changes, opt_state = optimizer.update(grad, opt_state, params)
         params = optax.apply_updates(params, changes)
-        if cfg.policy == "dp":
+        if cfg.policy in ("dp", "jepa"):
             decay = jnp.minimum(0.9999, 1 - (step + 1.0) ** -0.75)
             ema = jax.tree.map(lambda old, new: old * decay + new * (1 - decay), ema, params)
         else:
@@ -260,11 +279,13 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dataset", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--policy", choices=("dp", "act"), required=True)
+    parser.add_argument("--policy", choices=("dp", "act", "jepa"), required=True)
     parser.add_argument("--visual-plan", action="store_true", help="Image DP with auxiliary endpoint supervision")
+    parser.add_argument("--wrist-contrast", action="store_true", help="Use red contrast moments for wrist JEPA")
+    parser.add_argument("--world-actions", action="store_true", help="JEPA with absolute commands and clock features")
     parser.add_argument("--color-jitter", action="store_true", help="Vary lighting and saturation during RGB training")
     parser.add_argument(
-        "--command-history", action="store_true", help="Include elapsed time and the last command in DP observations"
+        "--command-history", action="store_true", help="Include elapsed time and the last command for DP or JEPA"
     )
     budget = parser.add_mutually_exclusive_group()
     budget.add_argument("--steps", type=int, default=100)

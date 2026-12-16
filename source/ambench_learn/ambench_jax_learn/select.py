@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Select a JAX ACT or DP checkpoint on paired MuJoCo trials and freeze it before final evaluation."""
+"""Select a JAX ACT, DP or JEPA checkpoint on paired MuJoCo trials and freeze it before final evaluation."""
 
 from __future__ import annotations
 
@@ -7,7 +7,11 @@ import argparse
 import hashlib
 import json
 import math
+import multiprocessing
+import os
 import shutil
+from concurrent.futures import ProcessPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
 
 import numpy as np
@@ -94,6 +98,14 @@ def summary(rows: list[dict]) -> dict:
     )
 
 
+def _trial(path: Path, sha256: str, args: argparse.Namespace, options: dict, seed: int) -> dict:
+    policy = Policy(path, args.policy_seed)
+    if checksum(path) != sha256:
+        raise ValueError(f"Checkpoint changed during selection: {path}")
+    with Environment(args.task, **options) as env:
+        return evaluate(env, Player(policy, args.research_state, args.size), args, seed)
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run", type=Path, required=True, help="Training directory with snapshots and metrics.jsonl")
@@ -105,6 +117,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--final-seed", type=int, default=33001)
     parser.add_argument("--selection-episodes", type=int, default=10)
     parser.add_argument("--final-episodes", type=int, default=30)
+    parser.add_argument("--workers", type=int, default=1, help="Concurrent native CPU rollouts")
     parser.add_argument("--policy-seed", type=int, default=42)
     parser.add_argument("--size", type=int, default=384)
     parser.add_argument("--final-video", nargs="+", choices=("scene", "base", "ee"), default=[])
@@ -118,6 +131,8 @@ def main(argv: list[str] | None = None) -> None:
     appearance.add_argument("--visual-randomization", action="store_true")
     parser.add_argument("--steps", type=int, help="Smoke test only, cap steps per episode")
     args = parser.parse_args(argv)
+    if args.workers < 1 or (args.workers > 1 and os.environ.get("JAX_PLATFORMS") != "cpu"):
+        parser.error("Use a positive worker count and CPU Docker for parallel rollouts")
     if args.research_visuals and PROFILES[args.task].task != "PressButton":
         parser.error("--research-visuals requires PressButton")
     if not 1 <= args.size <= 1280 or not 2 <= args.video_size <= 1280 or args.video_size % 2:
@@ -159,11 +174,22 @@ def main(argv: list[str] | None = None) -> None:
     selection_file = args.out / "selection.json"
     write_json(selection_file, report)
     args.command, args.tracking, args.video = "eval", False, []
-    with Environment(args.task, **options) as env:
+    executor = (
+        ProcessPoolExecutor(args.workers, mp_context=multiprocessing.get_context("spawn"))
+        if args.workers > 1
+        else nullcontext()
+    )
+    with executor as pool, Environment(args.task, **options) as env:
         policy = None
 
         def trials(path: Path, expected: str, seeds: list[int], *, record: bool = False) -> list[dict]:
             nonlocal policy
+            trial_args = argparse.Namespace(**vars(args))
+            if record:
+                trial_args.video = args.final_video
+            if pool is not None:
+                jobs = [pool.submit(_trial, path, expected, trial_args, options, seed) for seed in seeds]
+                return [job.result() for job in jobs]
             loaded = Policy(path, args.policy_seed)
             if checksum(path) != expected:
                 raise ValueError(f"Checkpoint changed during selection: {path}")
@@ -173,9 +199,6 @@ def main(argv: list[str] | None = None) -> None:
                 # Keep the same JIT callable for all snapshots with identical static configuration.
                 policy.params, policy.stats, policy.step = loaded.params, loaded.stats, loaded.step
             player = Player(policy, args.research_state, args.size)
-            trial_args = argparse.Namespace(**vars(args))
-            if record:
-                trial_args.video = args.final_video
             return [evaluate(env, player, trial_args, seed) for seed in seeds]
 
         for candidate in candidates:

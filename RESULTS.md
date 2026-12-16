@@ -1,5 +1,7 @@
 # 迁移与实验记录
 
+新增 [106 个注册环境的场景 JEPA 评测与腕图重训](JEPA_SUITE.md)。按每个 ID 30 回合汇总，标定场景组为 3,102/3,180，固定视觉特征均值为 606/3,180。[按任务与本体分解](README.md#各任务成功次数)和[腕图 JEPA 对照](JEPA_SUITE.md#腕图策略的实验记录)分别记录结果。下方按原实验协议保留历史记录。
+
 基准为本库 `research@ca6fdc2d32c1a033c5d246483df0fd3dbb4e56f0`。可用 `git show ca6fdc2:usage.md`、`git show ca6fdc2:uaquad.md`、`git show ca6fdc2:tilting.md` 和 `git show ca6fdc2:extensions.md` 复核原始协议和成绩。下表报告本次实跑的结果，原分支与新分支的几何、图像、动力学、随机序列和部分策略架构不同。相同种子编号不保证生成相同场景。成功次数相同只支持该任务和该批次上的观察，不能证明跨引擎或全套模型精度等价。
 
 ## 迁移边界

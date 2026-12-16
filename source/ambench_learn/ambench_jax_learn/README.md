@@ -1,5 +1,7 @@
 # JAX 高层策略与演示数据
 
+腕图动作块使用 `./am train --policy jepa` 和 `./am eval --checkpoint`，见[原始数据、训练与推理](WRIST_JEPA.md)。固定相机规划使用 `scene_train` 和 `./am eval --scene-jepa`，见[106 个注册环境的复现说明](../../../JEPA_SUITE.md)。两者使用不同数据和相机，不能互换权重。
+
 以下命令从仓库根目录执行。先按根 README 构建 Docker 镜像。每个训练和导出任务使用独立的空输出目录。
 
 UAQuad 按钮任务的 `./am intact-train`、预训练权重、模型大小约束和闭环评测见[高精度 INTACT-JEPA](../../../INTACT.md)。同一任务的三种高层均可用 `./am python -m ambench_jax_learn.motion_params` 核对训练和推理参数量。

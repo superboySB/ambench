@@ -10,6 +10,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from .jepa_losses import sigreg
+
 Array = jax.Array
 
 
@@ -27,20 +29,26 @@ class Config:
     kl_weight: float = 10.0
     visual_plan: bool = False
     command_history: bool = False
+    wrist_contrast: bool = False
+    world_actions: bool = False
 
     def __post_init__(self) -> None:
-        if self.policy not in ("act", "dp") or self.dim not in (8, 12):
-            raise ValueError("Expected act or dp with 8D EE or 12D BaseJoint trajectories")
+        if self.policy not in ("act", "dp", "jepa") or self.dim not in (8, 12):
+            raise ValueError("Expected act, dp or jepa with 8D EE or 12D BaseJoint trajectories")
         if self.stride < 1 or not 0 < self.execute <= self.horizon or self.width < 16 or self.width % 8:
             raise ValueError("Invalid stride, execution length, horizon or width (multiple of 8 required)")
         if self.policy == "dp" and (self.horizon % 4 or not 0 < self.inference_steps <= self.diffusion_steps):
             raise ValueError("DP requires horizon divisible by 4 and valid DDIM steps")
         if self.image_size and self.image_size < 16:
             raise ValueError("Set image size to 0 for state only, or at least 16 for RGB")
-        if self.visual_plan and (self.policy != "dp" or not self.image_size):
-            raise ValueError("Visual planning requires DP with wrist images")
-        if self.command_history and self.policy != "dp":
-            raise ValueError("Command history requires DP")
+        if (self.visual_plan or self.policy == "jepa") and (self.policy == "act" or not self.image_size):
+            raise ValueError("Visual planning requires DP or JEPA with wrist images")
+        if self.command_history and self.policy == "act":
+            raise ValueError("Command history requires DP or JEPA")
+        if self.wrist_contrast and self.policy != "jepa":
+            raise ValueError("Red contrast moments require wrist JEPA")
+        if self.world_actions and (self.policy != "jepa" or not self.command_history):
+            raise ValueError("World action chunks require JEPA with command history")
 
     @property
     def channels(self) -> int:
@@ -71,25 +79,80 @@ class VisualPlan(nn.Module):
     """Learn image moments and an auxiliary endpoint from RGB and pose alone."""
 
     width: int
+    contrast: bool = False
 
     @nn.compact
     def __call__(self, state: Array, rgb: Array) -> Array:
         batch, history, height, width, _ = rgb.shape
-        pixels = rgb.reshape(batch * history, -1, 3).astype(jnp.float32) / 127.5 - 1
-        # Keep tiny objects visible. Soft attention at input resolution avoids
-        # aliasing from strided convolutions and needs no camera calibration.
-        features = nn.silu(nn.Dense(16)(pixels))
-        attention = nn.softmax(8 * nn.Dense(8)(features), axis=1)
+        pixels = rgb.reshape(batch * history, -1, 3).astype(jnp.float32)
+        if self.contrast:
+            # Red markers can be only a few pixels wide. Reject orange tool
+            # surfaces by penalizing unequal green and blue channels.
+            red, green, blue = jnp.split(pixels, 3, -1)
+            excess = red - jnp.maximum(green, blue) - 2 * jnp.abs(green - blue)
+            saliency = ((excess - 6) / 40).clip(0, 1) * ((red - 120) / 60).clip(0, 1)
+            attention = saliency / jnp.maximum(1.0, saliency.sum(1, keepdims=True))
+        else:
+            # Keep tiny objects visible. Soft attention at input resolution avoids
+            # aliasing from strided convolutions and needs no camera calibration.
+            features = nn.silu(nn.Dense(16)(pixels / 127.5 - 1))
+            attention = nn.softmax(8 * nn.Dense(8)(features), axis=1)
         y, x = jnp.meshgrid(jnp.linspace(-1, 1, height), jnp.linspace(-1, 1, width), indexing="ij")
         grid = jnp.stack([x, y, x**2, y**2], axis=-1).reshape(-1, 4)
         moments = jnp.einsum("bnc,nd->bcd", attention, grid)
-        area = -jnp.log(jnp.sum(attention**2, axis=1))
+        area = jnp.log1p(saliency.sum(1)) if self.contrast else -jnp.log(jnp.sum(attention**2, axis=1))
         image = jnp.concatenate([moments.reshape(batch, -1) * 5, area.reshape(batch, -1)], axis=-1)
         inputs = jnp.concatenate([state.clip(-4, 4).reshape(batch, -1), image], axis=-1)
         hidden = nn.silu(nn.Dense(2 * self.width)(inputs))
         hidden = nn.silu(nn.Dense(2 * self.width)(hidden))
         displacement = nn.Dense(3)(hidden)
         return jnp.concatenate([displacement, hidden], axis=-1)
+
+
+class WristJEPA(nn.Module):
+    """Use paired wrist images to predict the intent of a shared chunk actor."""
+
+    cfg: Config
+
+    def setup(self) -> None:
+        width = self.cfg.width
+        latent = width // 8
+        self.visual = VisualPlan(width // 2, contrast=self.cfg.wrist_contrast)
+        self.encoder = nn.Dense(latent)
+        self.history = nn.Dense(latent)
+        self.goal = nn.Dense(3)
+        self.actor = nn.Sequential(
+            [layer for _ in range(3) for layer in (nn.Dense(width), nn.LayerNorm(), nn.gelu)]
+            + [nn.Dense(self.cfg.horizon * self.cfg.channels)]
+        )
+        self.predictor = nn.Dense(latent)
+
+    def plan(self, z: Array, intent: Array, history: Array) -> Array:
+        slots = jnp.concatenate([z, intent, z * intent, history], -1)
+        return self.actor(slots).reshape(len(z), self.cfg.horizon, self.cfg.channels)
+
+    def __call__(
+        self, obs: Array, rgb: Array, future: Array | None = None, actions: Array | None = None
+    ) -> tuple[Array, ...]:
+        if (future is None) != (actions is None):
+            raise ValueError("Training requires both future positions and action chunks")
+        context = self.visual(obs, rgb)
+        xyz = obs[:, -1, :3]
+        z = self.encoder(xyz)
+        features = [obs.reshape(len(obs), -1).clip(-4, 4), context]
+        if self.cfg.world_actions:
+            phase = obs[:, -1, -1:] * jnp.array([1.0, 2.0, 4.0, 8.0]) * jnp.pi
+            features.extend([jnp.sin(phase), jnp.cos(phase)])
+        history = self.history(jnp.concatenate(features, -1))
+        goal = xyz + self.goal(context)
+        intent = jax.lax.stop_gradient(self.encoder(goal)) - z
+        direct = self.plan(z, intent, history)
+        if future is None:
+            return (direct,)
+        later = self.encoder(future)
+        physical = self.plan(z, later - z, history)
+        predicted = z + self.predictor(jnp.concatenate([z, actions.reshape(len(z), -1)], -1))
+        return direct, physical, context[:, :3], goal, z, later, predicted
 
 
 class AttentionBlock(nn.Module):
@@ -200,8 +263,22 @@ def loss(
     training: bool,
     endpoint: Array | None = None,
 ) -> Array:
-    """Return per-window losses. Validation ACT uses the zero-latent deployment path."""
+    """Return per-window losses. Validate action actors with deployment inputs only."""
     weights = {"params": params}
+    if cfg.policy == "jepa":
+        model = WristJEPA(cfg)
+        if not training:
+            direct = model.apply(weights, obs, rgb)[0]
+            return jnp.mean((direct - target) ** 2, axis=(1, 2))
+        if endpoint is None or endpoint.shape != (len(obs), 6):
+            raise ValueError("JEPA training needs the endpoint displacement and future XYZ for each window")
+        future = endpoint[:, 3:]
+        direct, physical, displacement, goal, z, later, predicted = model.apply(weights, obs, rgb, future, target)
+        imitation = jnp.mean((direct - target) ** 2 + (physical - target) ** 2, axis=(1, 2))
+        spatial = jnp.mean((goal - future) ** 2 + (displacement - endpoint[:, :3]) ** 2, axis=1)
+        dynamics = jnp.mean((predicted - jax.lax.stop_gradient(later)) ** 2, axis=1)
+        spread = sigreg(jnp.concatenate([z, later]), key, num_proj=16)
+        return 0.5 * imitation + 0.1 * spatial + 0.02 * dynamics + 0.0001 * spread
     if cfg.policy == "act":
         if training:
             pred, kl = ACT(cfg).apply(weights, obs, rgb, target, mask, rngs={"sample": key})
@@ -235,6 +312,8 @@ def predict(params: dict, cfg: Config, obs: Array, rgb: Array, key: Array) -> Ar
     weights = {"params": params}
     if cfg.policy == "act":
         return ACT(cfg).apply(weights, obs, rgb)[0]
+    if cfg.policy == "jepa":
+        return WristJEPA(cfg).apply(weights, obs, rgb)[0]
     model = Diffusion(cfg)
     context = model.apply(weights, obs, rgb, method=model.encode)
     alphas = alpha_bar(cfg.diffusion_steps)

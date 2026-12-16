@@ -43,7 +43,7 @@ class Policy:
 
     def reset(self, seed: int | None = None, initial_action: np.ndarray | None = None) -> None:
         self.rng = np.random.default_rng(self.seed if seed is None else seed)
-        self.history: deque[tuple[np.ndarray, np.ndarray]] = deque(maxlen=2 if self.cfg.policy == "dp" else 1)
+        self.history: deque[tuple[np.ndarray, np.ndarray]] = deque(maxlen=1 if self.cfg.policy == "act" else 2)
         self.pending: deque[np.ndarray] = deque()
         self.previous = initial_action
         self.tick = 0
@@ -53,12 +53,12 @@ class Policy:
         """Require images only on the current or preceding observation of a query."""
         if not self.cfg.image_size:
             return False
-        return not self.pending or (self.cfg.policy == "dp" and len(self.pending) == self.cfg.stride)
+        return not self.pending or (self.history.maxlen == 2 and len(self.pending) == self.cfg.stride)
 
     def chunk(self, obs: np.ndarray, images: np.ndarray, seed: int) -> np.ndarray:
         """Run a stateless query so multiple remote clients never share episode history."""
         cfg = self.cfg
-        history = 2 if cfg.policy == "dp" else 1
+        history = self.history.maxlen
         image_shape = (cfg.image_size, cfg.image_size, 3) if cfg.image_size else (0,)
         obs_dim = 2 * cfg.dim + 1 if cfg.command_history else cfg.dim
         if obs.shape != (history, obs_dim) or obs.dtype != np.float32 or not np.isfinite(obs).all():
@@ -77,6 +77,9 @@ class Policy:
         if not np.isfinite(target).all():
             raise FloatingPointError("Policy returned a nonfinite action")
         anchor = obs[-1, cfg.dim : -1] if cfg.command_history else obs[-1]
+        if cfg.world_actions:
+            anchor = np.zeros_like(anchor)
+            anchor[3] = 1
         return absolute(anchor, target, six_d=cfg.policy == "dp")
 
     def act(self, state: np.ndarray, rgb: np.ndarray | None = None) -> np.ndarray:
@@ -90,6 +93,8 @@ class Policy:
                 previous = state.copy() if self.previous is None else self.previous.copy()
                 if self.previous is None:
                     previous[-1] = 0.0
+                    if cfg.policy == "jepa":
+                        previous[3:7] = [1, 0, 0, 0]
                 previous[3:7] = rotations(previous).as_quat(canonical=True)[0, [3, 0, 1, 2]]
                 state = np.concatenate((state, previous, np.float32([self.tick / 120]))).astype(np.float32)
             image = np.empty((0,), np.uint8)

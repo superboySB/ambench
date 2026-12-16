@@ -247,3 +247,23 @@ class OpenPIPlayer(Player):
         # zero. Width is measured in metres and cannot be used as a setpoint.
         command[-1] = 0.0 if self.research else env.robot.last_target[-1]
         self.policy.reset(initial_action=command)
+
+
+class ScenePlayer(Player):
+    """Capture a static workcell at reset. No object state enters the learned policy."""
+
+    def __init__(self, path: Path) -> None:
+        from ambench_jax_learn.scene import ScenePolicy
+
+        super().__init__(ScenePolicy(path))
+
+    def reset(self, env: Environment, obs: dict) -> None:
+        from .scene_features import scene_features
+
+        if env.steps:
+            # Returning from manual GUI control resumes the original timeline.
+            return
+        self.policy.start(env.profile.id, scene_features(env), env.state(obs))
+
+    def act(self, env: Environment, obs: dict) -> tuple[np.ndarray, None]:
+        return self.policy.command(env.steps), None

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Episode-local windows for ACT and Diffusion Policy, with WXYZ quaternions."""
+"""Episode-local policy windows with WXYZ quaternions."""
 
 from __future__ import annotations
 
@@ -201,7 +201,7 @@ def _rows(rows: list[dict], dim: int, rgb: np.ndarray) -> Trajectory:
 
 @dataclass(frozen=True)
 class Windows:
-    """The second observation of a DP window is always its action anchor."""
+    """Frame pairs end at the action anchor. Future positions are training targets only."""
 
     obs: np.ndarray
     frames: np.ndarray
@@ -210,6 +210,7 @@ class Windows:
     mask: np.ndarray
     episode_ends: np.ndarray
     endpoints: np.ndarray
+    future: np.ndarray | None = None
 
     @classmethod
     def read(
@@ -222,9 +223,11 @@ class Windows:
         *,
         command_history: bool = False,
         sample_stride: int = 1,
+        world_actions: bool = False,
     ) -> Windows:
         observations, frames, images, targets, masks, lengths = [], [], [], [], [], []
-        endpoints = []
+        endpoints, future = [], []
+        paired = policy in ("dp", "jepa")
         offset = 0
         for episode, (state, action, rgb) in enumerate(episodes(root, size)):
             n = len(state)
@@ -239,32 +242,37 @@ class Windows:
             for trajectory in (state, action):
                 if not np.isfinite(trajectory).all() or np.any(np.linalg.norm(trajectory[:, 3:7], axis=-1) < 1e-6):
                     raise ValueError(f"Invalid pose in episode {episode}")
-            if policy == "dp":
+            if paired:
                 # The last action in each interval is the next interpolation
                 # knot when anchoring a plan on the previous issued command.
                 offset_in_step = stride - 1 if command_history else 0
                 t = np.arange(n - stride * (horizon - 1) - offset_in_step)
                 if not len(t):
-                    raise ValueError(f"Episode {episode} too short for full diffusion horizon")
+                    raise ValueError(f"Episode {episode} too short for full {policy} horizon")
                 history = np.column_stack(((t - stride).clip(min=0), t))
                 steps = t[:, None] + np.arange(horizon) * stride + offset_in_step
+                if policy == "jepa":
+                    future.append(state[(t + horizon * stride).clip(max=n - 1), :3])
             else:
                 t = np.arange(n // stride) * stride
                 if not len(t):
                     raise ValueError(f"Episode {episode} too short for ACT stride")
                 history = t[:, None]
                 steps = t[:, None] + np.arange(horizon) * stride
-            mask = steps < (n if policy == "dp" else n // stride * stride)
+            mask = steps < (n if paired else n // stride * stride)
             obs = state[history]
             obs[..., 3:7] = rotations(obs).as_quat(canonical=True)[:, [3, 0, 1, 2]].reshape(*history.shape, 4)
             anchor = state[t]
             if command_history:
-                if policy != "dp":
-                    raise ValueError("Only diffusion plans can use command history")
+                if not paired:
+                    raise ValueError("Command history requires DP or JEPA")
                 previous = action[(history - 1).clip(min=0)]
                 # No planned command exists before the first observation.
                 initial = state[0].copy()
                 initial[-1] = 0.0
+                if policy == "jepa":
+                    # A measured link quaternion need not be in the command frame.
+                    initial[3:7] = [1, 0, 0, 0]
                 previous[history == 0] = initial
                 previous[..., 3:7] = (
                     rotations(previous).as_quat(canonical=True)[:, [3, 0, 1, 2]].reshape(*history.shape, 4)
@@ -272,6 +280,9 @@ class Windows:
                 seconds = np.float32(history[..., None] * sample_stride / 120)
                 obs = np.concatenate((obs, previous, seconds), axis=-1)
                 anchor = previous[:, -1]
+            if world_actions:
+                anchor = np.zeros_like(anchor)
+                anchor[:, 3] = 1
             observations.append(obs)
             frames.append(history.astype(np.int32) + offset)
             images.append(rgb)
@@ -288,4 +299,5 @@ class Windows:
             np.concatenate(masks),
             np.cumsum(lengths),
             np.stack(endpoints),
+            np.concatenate(future) if future else None,
         )

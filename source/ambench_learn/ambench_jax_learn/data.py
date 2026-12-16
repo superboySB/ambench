@@ -212,7 +212,17 @@ class Windows:
     endpoints: np.ndarray
 
     @classmethod
-    def read(cls, root: Path, policy: str, size: int, stride: int, horizon: int) -> Windows:
+    def read(
+        cls,
+        root: Path,
+        policy: str,
+        size: int,
+        stride: int,
+        horizon: int,
+        *,
+        command_history: bool = False,
+        sample_stride: int = 1,
+    ) -> Windows:
         observations, frames, images, targets, masks, lengths = [], [], [], [], [], []
         endpoints = []
         offset = 0
@@ -230,11 +240,14 @@ class Windows:
                 if not np.isfinite(trajectory).all() or np.any(np.linalg.norm(trajectory[:, 3:7], axis=-1) < 1e-6):
                     raise ValueError(f"Invalid pose in episode {episode}")
             if policy == "dp":
-                t = np.arange(n - stride * (horizon - 1))
+                # The last action in each interval is the next interpolation
+                # knot when anchoring a plan on the previous issued command.
+                offset_in_step = stride - 1 if command_history else 0
+                t = np.arange(n - stride * (horizon - 1) - offset_in_step)
                 if not len(t):
                     raise ValueError(f"Episode {episode} too short for full diffusion horizon")
                 history = np.column_stack(((t - stride).clip(min=0), t))
-                steps = t[:, None] + np.arange(horizon) * stride
+                steps = t[:, None] + np.arange(horizon) * stride + offset_in_step
             else:
                 t = np.arange(n // stride) * stride
                 if not len(t):
@@ -244,11 +257,26 @@ class Windows:
             mask = steps < (n if policy == "dp" else n // stride * stride)
             obs = state[history]
             obs[..., 3:7] = rotations(obs).as_quat(canonical=True)[:, [3, 0, 1, 2]].reshape(*history.shape, 4)
+            anchor = state[t]
+            if command_history:
+                if policy != "dp":
+                    raise ValueError("Only diffusion plans can use command history")
+                previous = action[(history - 1).clip(min=0)]
+                # No planned command exists before the first observation.
+                initial = state[0].copy()
+                initial[-1] = 0.0
+                previous[history == 0] = initial
+                previous[..., 3:7] = (
+                    rotations(previous).as_quat(canonical=True)[:, [3, 0, 1, 2]].reshape(*history.shape, 4)
+                )
+                seconds = np.float32(history[..., None] * sample_stride / 120)
+                obs = np.concatenate((obs, previous, seconds), axis=-1)
+                anchor = previous[:, -1]
             observations.append(obs)
             frames.append(history.astype(np.int32) + offset)
             images.append(rgb)
             masks.append(mask)
-            targets.append(relative(state[t], action[steps.clip(max=n - 1)], six_d=policy == "dp"))
+            targets.append(relative(anchor, action[steps.clip(max=n - 1)], six_d=policy == "dp"))
             lengths.append(len(t))
             endpoints.append(state[-1, :3].copy())
             offset += n

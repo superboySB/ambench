@@ -107,10 +107,23 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--final-episodes", type=int, default=30)
     parser.add_argument("--policy-seed", type=int, default=42)
     parser.add_argument("--size", type=int, default=384)
+    parser.add_argument("--final-video", nargs="+", choices=("scene", "base", "ee"), default=[])
+    parser.add_argument("--video-size", type=int, default=192, help="Square video resolution independent of policy RGB")
     parser.add_argument("--substeps", type=int, default=2)
     parser.add_argument("--research-state", action="store_true")
+    parser.add_argument("--robot-meshes", help="Directory of converted Scorpion meshes")
+    parser.add_argument("--saturation", action="store_true")
+    appearance = parser.add_mutually_exclusive_group()
+    appearance.add_argument("--research-visuals", action="store_true")
+    appearance.add_argument("--visual-randomization", action="store_true")
     parser.add_argument("--steps", type=int, help="Smoke test only, cap steps per episode")
     args = parser.parse_args(argv)
+    if args.research_visuals and PROFILES[args.task].task != "PressButton":
+        parser.error("--research-visuals requires PressButton")
+    if not 1 <= args.size <= 1280 or not 2 <= args.video_size <= 1280 or args.video_size % 2:
+        parser.error("Use an image size of 1–1280 and an even video size of 2–1280")
+    if len(set(args.final_video)) != len(args.final_video):
+        parser.error("Select each video camera once")
     if min(args.selection_episodes, args.final_episodes, args.substeps, args.size) < 1 or (
         args.steps is not None and args.steps < 1
     ):
@@ -121,13 +134,22 @@ def main(argv: list[str] | None = None) -> None:
         parser.error("Use nonnegative seeds and disjoint selection and final seeds")
     candidates = inventory(args.run, args.checkpoints, args.require_eight)
     args.out.mkdir(parents=True, exist_ok=False)
+    options = dict(
+        substeps=args.substeps,
+        robot_meshes=args.robot_meshes,
+        saturation=args.saturation,
+        research_visuals=args.research_visuals,
+        visual_randomization=args.visual_randomization,
+    )
     protocol = dict(
         task_id=args.task,
         selection_seeds=selection,
         final_seeds=final,
         policy_seed=args.policy_seed,
         size=args.size,
-        substeps=args.substeps,
+        final_video=args.final_video,
+        video_size=args.video_size,
+        **options,
         research_state=args.research_state,
         steps=args.steps,
         smoke_only=args.steps is not None,
@@ -137,10 +159,10 @@ def main(argv: list[str] | None = None) -> None:
     selection_file = args.out / "selection.json"
     write_json(selection_file, report)
     args.command, args.tracking, args.video = "eval", False, []
-    with Environment(args.task, substeps=args.substeps) as env:
+    with Environment(args.task, **options) as env:
         policy = None
 
-        def trials(path: Path, expected: str, seeds: list[int]) -> list[dict]:
+        def trials(path: Path, expected: str, seeds: list[int], *, record: bool = False) -> list[dict]:
             nonlocal policy
             loaded = Policy(path, args.policy_seed)
             if checksum(path) != expected:
@@ -151,7 +173,10 @@ def main(argv: list[str] | None = None) -> None:
                 # Keep the same JIT callable for all snapshots with identical static configuration.
                 policy.params, policy.stats, policy.step = loaded.params, loaded.stats, loaded.step
             player = Player(policy, args.research_state, args.size)
-            return [evaluate(env, player, args, seed) for seed in seeds]
+            trial_args = argparse.Namespace(**vars(args))
+            if record:
+                trial_args.video = args.final_video
+            return [evaluate(env, player, trial_args, seed) for seed in seeds]
 
         for candidate in candidates:
             rows = trials(Path(candidate["path"]), candidate["sha256"], selection)
@@ -171,7 +196,7 @@ def main(argv: list[str] | None = None) -> None:
         lock_file = args.out / "locked.json"
         write_json(lock_file, lock)
         lock_sha = checksum(lock_file)
-        rows = trials(selected, best["sha256"], final)
+        rows = trials(selected, best["sha256"], final, record=True)
         result = dict(**lock, lock_sha256=lock_sha, results=rows, summary=summary(rows))
         write_json(args.out / "results.json", result)
         print(json.dumps(dict(step=best["step"], final=result["summary"])), flush=True)

@@ -45,17 +45,34 @@ def test_paired_trials_then_locked_final(tmp_path: Path, monkeypatch: pytest.Mon
     def evaluate(env, player, args, seed):
         step = player.policy.step
         calls.append((step, seed))
+        assert player.size == 64
         if seed >= 33001:
+            assert args.video == ["base", "scene", "ee"] and args.size == 64 and args.video_size == 192
             lock = json.loads((out / "locked.json").read_text())
             assert lock["selected"]["step"] == step == 2
             assert lock["selected"]["sha256"] == select.checksum(out / "selected.npz")
         else:
+            assert not args.video
             assert not (out / "locked.json").exists()
         return dict(success=step != 5, timeout=step == 5, tracking_rmse_m=0.003)
 
     monkeypatch.setattr(select, "Policy", load)
     monkeypatch.setattr(select, "evaluate", evaluate)
-    select.main(["--run", str(tmp_path), "--out", str(out), "--require-eight"])
+    select.main(
+        [
+            "--run",
+            str(tmp_path),
+            "--out",
+            str(out),
+            "--require-eight",
+            "--size",
+            "64",
+            "--final-video",
+            "base",
+            "scene",
+            "ee",
+        ]
+    )
     assert calls[:80] == [(step, seed) for step in range(1, 9) for seed in range(23001, 23011)]
     assert calls[80:] == [(2, seed) for seed in range(33001, 33031)]
     result = json.loads((out / "results.json").read_text())

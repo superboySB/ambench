@@ -1,6 +1,5 @@
 Deprecated==3.0.1
 Farama-Notifications==0.0.6
-ImageIO==2.38.2
 PyOpenGL==4.0.0
 PyYAML==6.0.5
 Pygments==2.21.0
@@ -44,7 +43,6 @@ grpcio==1.86.1
 gymnasium==1.4.0
 humanize==4.17.0
 idna==3.22
-imageio-ffmpeg==0.8.2
 iniconfig==2.3.1
 jax-cuda12-pjrt==0.8.1
 jax-cuda12-plugin==0.8.1

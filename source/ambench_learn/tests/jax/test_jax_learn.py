@@ -7,6 +7,7 @@ import threading
 from http.server import HTTPServer
 from pathlib import Path
 
+import jax
 import msgpack
 import numpy as np
 import pytest
@@ -14,7 +15,7 @@ from ambench_jax_learn import OpenPIPolicy, Policy
 from ambench_jax_learn.data import CAMERA, Windows, absolute, episodes, interpolate, relative
 from ambench_jax_learn.protocol import make_handler
 from ambench_jax_learn.serve import Backend
-from ambench_jax_learn.train import main, normalize
+from ambench_jax_learn.train import jitter_rgb, main, normalize
 from PIL import Image
 from scipy.spatial.transform import Rotation
 from websockets.sync.server import ServerConnection, serve
@@ -102,9 +103,36 @@ def test_windows_and_split(tmp_path: Path) -> None:
     np.testing.assert_allclose(act.target[6, 0, 0], 0.01, atol=1e-6)
 
 
-def test_lerobot_parquet(tmp_path: Path) -> None:
+def test_command_history_is_causal_and_uses_control_ticks(tmp_path: Path) -> None:
+    state, action, rgb = make_episode(12, 8, 0)
+    action[:, 1] = np.arange(len(action)) * 0.005
+    np.savez(tmp_path / "episode.npz", state=state, action=action, rgb=rgb)
+    data = Windows.read(tmp_path, "dp", 16, 2, 4, command_history=True, sample_stride=3)
+    np.testing.assert_equal(data.episode_ends, [5])
+    assert data.obs.shape == (5, 2, 17)
+    np.testing.assert_allclose(data.obs[0, :, 8:15], state[[0, 0], :-1])
+    np.testing.assert_equal(data.obs[0, :, 15:], 0)
+    np.testing.assert_allclose(data.obs[4, :, 8:16], action[[1, 3]])
+    np.testing.assert_allclose(data.obs[4, :, 16], [0.05, 0.1])
+    decoded = absolute(data.obs[4, -1, 8:16], data.target[4], six_d=True)
+    np.testing.assert_allclose(decoded, action[[5, 7, 9, 11]], atol=1e-6)
+    plan = interpolate(decoded, 6, data.obs[4, -1, 8:16])
+    np.testing.assert_allclose(plan[5::6], action[[5, 7, 9, 11]], atol=1e-6)
+
+
+def test_jitter_preserves_temporal_alignment() -> None:
+    views = np.full((16, 2, 16, 16, 3), [63, 127, 255], np.uint8)
+    changed = np.asarray(jitter_rgb(views, jax.random.key(42)))
+    np.testing.assert_array_equal(changed, jitter_rgb(views, jax.random.key(42)))
+    np.testing.assert_array_equal(changed[:, 0], changed[:, 1])
+    assert (changed != views).any() and 0 <= changed.min() <= changed.max() <= 255
+    assert not np.array_equal(changed, jitter_rgb(views, jax.random.key(43)))
+
+
+def test_lerobot_parquet(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import pyarrow as pa
     import pyarrow.parquet as pq
+    from ambench_jax import demos
 
     root = tmp_path / "lerobot"
     (root / "meta").mkdir(parents=True)
@@ -114,6 +142,7 @@ def test_lerobot_parquet(tmp_path: Path) -> None:
         "total_episodes": 2,
         "total_frames": 8,
         "fps": 120,
+        "ambench": {"state_keys": ["ee_pos", "ee_quat", "gripper_width"]},
     }
     (root / "meta/info.json").write_text(json.dumps(info))
     rows = []
@@ -131,18 +160,29 @@ def test_lerobot_parquet(tmp_path: Path) -> None:
                     CAMERA: {"bytes": image.getvalue(), "path": None},
                 }
             )
-    pq.write_table(pa.Table.from_pylist(rows), root / "data/chunk-000/file-000.parquet")
+    # Episode 0 spans two files. Episode 1 shares the second file with it.
+    pq.write_table(pa.Table.from_pylist(rows[:2]), root / "data/chunk-000/file-000.parquet")
+    pq.write_table(pa.Table.from_pylist(rows[2:]), root / "data/chunk-000/file-001.parquet")
     samples = list(episodes(tmp_path, 20))
     assert len(samples) == 2
     np.testing.assert_array_equal(samples[1][0], state)
     np.testing.assert_array_equal(samples[1][2], rgb)
+    out = tmp_path / "cache"
+    monkeypatch.setattr(
+        sys, "argv", ["demos", "--dataset", str(root), "--out", str(out), "--workers", "2", "--size", "20"]
+    )
+    demos.main()
+    for expected, decoded in zip(samples, episodes(out, 20), strict=True):
+        for src, dst in zip(expected, decoded, strict=True):
+            np.testing.assert_array_equal(src, dst)
 
 
 @pytest.mark.parametrize(
-    ("family", "dim", "size", "visual_plan"), [("dp", 8, 16, False), ("act", 12, 0, False), ("dp", 12, 16, True)]
+    ("family", "dim", "size", "visual_plan", "history"),
+    [("dp", 8, 16, False, False), ("act", 12, 0, False, False), ("dp", 12, 16, True, False), ("dp", 8, 16, True, True)],
 )
 def test_train_reload_and_replan(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, family: str, dim: int, size: int, visual_plan: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, family: str, dim: int, size: int, visual_plan: bool, history: bool
 ) -> None:
     for index in range(2):
         state, action, rgb = make_episode(12, dim, index)
@@ -177,10 +217,13 @@ def test_train_reload_and_replan(
     ]
     if visual_plan:
         cli.append("--visual-plan")
+    if history:
+        cli.extend(["--command-history", "--color-jitter", "--state-noise", "0.12"])
     monkeypatch.setattr(sys, "argv", cli)
     main()
     model = Policy(out / "latest.npz")
     assert model.cfg.visual_plan == visual_plan
+    assert model.cfg.command_history == history
     assert model.step == 2
     assert model.needs_rgb == bool(size)
 

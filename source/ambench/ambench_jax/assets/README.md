@@ -1,6 +1,41 @@
 # 飞行器与末端坐标
 
-本目录的三份 Scorpion URDF 来自本仓库 `research` 分支的 `ca6fdc2`，保留原始字节。运行时由 [morphology.py](../morphology.py) 读取关节树、轴、质量、惯量和连杆变换，生成 MuJoCo 场景。URDF 内的网格路径属于上游描述，加载器只读运动学和惯性数据。实际渲染和碰撞采用参数化几何体，不需要查找这些网格。
+本目录的三份 Scorpion URDF 来自本仓库 `research` 分支的 `ca6fdc2`，保留原始字节。运行时由 [morphology.py](../morphology.py) 读取关节树、轴、质量、惯量和连杆变换，生成 MuJoCo 场景。默认使用参数化几何体渲染与碰撞，不依赖 URDF 中的外部网格路径。需要原始外观时可单独启用下文的本体网格。
+
+## 原始本体网格
+
+从本地 Git 历史提取原机器人文件，在 CPU 容器内做一次离线转换。需要完整的 `ca6fdc2` 版本、已构建的 CPU 镜像和约 400 MB 空闲空间。OpenUSD 仅安装到独立的转换目录。转换器要求新的输出目录，已生成网格可直接跳到下一组命令。
+
+```bash
+export TMPDIR="$PWD/outputs/tmp"
+git archive ca6fdc2d32c1a033c5d246483df0fd3dbb4e56f0:source/ambench/ambench/assets/robots '*.usd' |
+  ./am bash -c 'mkdir -p outputs/scorpion-source && tar -x -C outputs/scorpion-source'
+./am python -m pip install --no-deps --target outputs/scorpion-usd usd-core==25.11
+./am bash -c 'PYTHONPATH=/work/outputs/scorpion-usd:$PYTHONPATH python -m ambench_jax.mesh_export --source outputs/scorpion-source --out outputs/scorpion-meshes'
+```
+
+生成的 `outputs/scorpion-meshes/` 约 35 MiB，包括各机型清单和按内容哈希命名的 MuJoCo MSH 文件。只需保留或同步该目录。运行环境无需安装 OpenUSD。以下用法也支持 `--visual-randomization`。录制会保存网格目录路径，跨机器回放时请保持相同的相对路径。
+
+```bash
+./am eval --robot-meshes outputs/scorpion-meshes --seed 42
+./am play --robot-meshes outputs/scorpion-meshes --task PressButton-Am-OmniHexa-Abs-PID-Direct-v0
+./am record --robot-meshes outputs/scorpion-meshes --task PressButton-Am-EE-Abs-PID-Direct-Fast-v0 \
+  --size 64 --seed 42 --out outputs/scorpion-record
+./am python -m ambench_jax_learn.canonical replay --input outputs/scorpion-record --episode 0
+./am test -q source/ambench/tests/jax/test_meshes.py
+```
+
+| 机型 | 原始文件 | 可见网格数 | 三角面数 |
+| --- | --- | ---: | ---: |
+| EE | `end_effector.usd` | 3 | 2,634 |
+| UAQuad | `quad_scorpion.usd` | 13 | 306,808 |
+| UAHexa | `hexa_scorpion_uac.usd` | 21 | 692,108 |
+| FAHexa | `hexa_scorpion.usd` | 21 | 692,108 |
+| OmniHexa | `omni_scorpion.usd` | 17 | 401,054 |
+
+[转换器](../mesh_export.py) 读取各 `visuals` 节点的三角面和层级变换，保留 UAQuad 指尖沿局部 X 轴 1.8 倍、OmniHexa 腕部和夹爪沿局部 Z 轴 1.65 倍的缩放。按各连杆零位换算到 MuJoCo 局部坐标。转换会核对三角面数，在 MuJoCo 中重新编译，并将每个网格零位的世界坐标包围盒与原文件逐项比较，容差 1 μm。两种固定六旋翼原左指向负 Y 运动，映射时按实际滑动方向配对。
+
+[加载器](../meshes.py) 将原始外观网格设为无质量、无碰撞，与飞行器简化碰撞体共用运动链。OmniHexa 的显示夹爪依据实测开口绕原舵机轴转动，接触仍由等效滑动指处理。桨叶保持原文件中的静止相位，材质采用近似颜色，法线由 MuJoCo 重建。末端视觉尺寸可能超出碰撞体，尤其是 UAQuad 的加长指尖。种子 42 下，五种 PID 本体各自以相同的脚本动作运行 PressButton，启用网格与默认模型的每步广义位置完全一致，均按压成功。图像观测会改变，视觉策略需要单独复测。
 
 ## 本体校准
 
@@ -46,6 +81,27 @@ UAQuad 电机力臂为 0.30 m，螺旋桨半径 0.190 m。两种固定六旋翼�
 FAHexa 的 MPC 配置使用 [mpc.py](../mpc.py) 的全身模型预测控制。每 25 ms 从测量位姿和速度重新规划 0.8 秒的 32 个时段。基座和四个臂关节的目标修正量在连续 3、5、8、16 个时段内分别保持不变。预测器使用逆动力学补偿后的二阶闭环响应，在每一步通过 MuJoCo 计算非线性末端位姿和空间雅可比矩阵。位置和朝向代价权重为 6000 和 200，同时惩罚偏离参考姿态和相邻控制量变化。每次规划执行一次带边界投影的 Gauss–Newton 更新，经过非线性代价复核与回溯后只应用第一组修正量。可用 `env.robot.mpc.plan` 和 `env.robot.mpc.cost` 查看控制序列和更新前后的代价。
 
 该求解器的优化变量为基座和机械臂参考值，与原 acados 的力、力矩及关节参考值方案不同。预测模型省略接触、气动扰动和电机饱和，实际积分按评测选项处理这些作用。机身朝向在局部切空间预测。为兼容高处检测和远距离作业，未使用原 MPC 对所有场景统一设置的固定空间上界。
+
+## PressButton 历史相机配色
+
+在历史视觉策略评测或本地查看时，可用 `--research-visuals` 或 `Environment(..., research_visuals=True)`。该选项只适用于单个 PressButton 环境，与 `--visual-randomization` 互斥。[research_visuals.py](../research_visuals.py) 以固定光照、低饱和度红色按钮和白色指尖近似历史图像。混凝土砌块纹理由回合种子在本地生成。相机内外参、碰撞体、按钮位置和成功条件均保持不变。`--servo` 和 `--motion` 的阈值跟踪器在此选项下将红色优势比从 3 调为 1.45。单独训练的像素分类器不随配色调整，应使用匹配训练数据的外观。
+
+下表对照 `ca6fdc2` 中 `usage_assets/animations/uaquad_pressbutton_seed{51,52}_ee_camera.mp4` 和 MuJoCo 的 UAQuad 腕相机首帧。历史视频去掉 36 像素标题栏后，将 320 像素的行号按比例折算到 384 像素。RGB 取各区域中位数。MuJoCo 使用种子 42，物体布局独立采样。
+
+| 画面 | 墙面 RGB | 按钮 RGB | 白色指尖首行 |
+| --- | --- | --- | ---: |
+| 历史视频 51 | 147, 142, 145 | 218, 107, 109 | 约 268 |
+| 历史视频 52 | 150, 148, 149 | 218, 109, 113 | 约 268 |
+| 历史配色与简化模型 | 150, 146, 149 | 219, 107, 112 | 317 |
+| 历史配色与原始本体网格 | 150, 146, 149 | 219, 107, 112 | 263 |
+
+若策略依赖指尖轮廓，建议同时启用 `--robot-meshes`。历史视频和新渲染仍有轮廓、阴影、纹理和压缩差异，需要单独评测策略精度。种子 42 的五种 PID 本体使用相同脚本动作，启用历史配色和原始网格后每步广义位置与默认配置一致，均按压成功。
+
+```bash
+./am eval --task PressButton-Am-UAQuad-Abs-PID-Direct-v0 --research-visuals --seed 42
+./am play --task PressButton-Am-UAQuad-Abs-PID-Direct-v0 --research-visuals --robot-meshes outputs/scorpion-meshes
+./am test -q source/ambench/tests/jax/test_research_visuals.py
+```
 
 ## 视觉域随机化
 

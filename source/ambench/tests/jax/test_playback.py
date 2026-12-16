@@ -6,7 +6,7 @@
 import json
 from pathlib import Path
 
-import imageio.v2 as imageio
+import av
 import numpy as np
 import pytest
 from ambench_jax.playback import generate
@@ -45,11 +45,14 @@ def test_preview_decodes_first_episode_in_camera_order(tmp_path: Path) -> None:
     rows = [dict(task_id=_TASK, seed=123, steps=24, success=True, timeout=False)]
     (tmp_path / "results.json").write_text(json.dumps({"results": rows}))
     for name, channel in (("scene", 0), ("ee", 1)):
-        with imageio.get_writer(tmp_path / f"{_TASK}-00000123-{name}.mp4", fps=30, codec="libx264") as writer:
+        with av.open(str(tmp_path / f"{_TASK}-00000123-{name}.mp4"), "w") as writer:
+            stream = writer.add_stream("libx264", rate=30)
+            stream.codec_context.width = stream.codec_context.height = 16
             for i in range(6):
                 frame = np.zeros((16, 16, 3), np.uint8)
                 frame[:, :, channel] = 255 if i < 3 else 100
-                writer.append_data(frame)
+                writer.mux(stream.encode(av.VideoFrame.from_ndarray(frame, format="rgb24")))
+            writer.mux(stream.encode())
     generate(tmp_path, gif=True)
     with Image.open(tmp_path / "preview.gif") as image:
         assert image.n_frames == 2 and image.size == (32, 16)

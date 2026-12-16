@@ -38,11 +38,13 @@ class WristTracker:
         self.velocity = np.zeros(3)
         self.goal = None
         self.beams = []
+        # The historical palette has white fingers and a less saturated cap.
+        self.red_ratio = 1.45 if env.research_visuals else 3.0
 
     def update(self, rgb: np.ndarray, obs: dict) -> None:
         if self.mask is None:
             red, green, blue = rgb.astype(float).transpose(2, 0, 1)
-            foreground = (red > 85) & (red > 3 * green) & (red > 3 * blue)
+            foreground = (red > 85) & (red > self.red_ratio * np.maximum(green, blue))
         else:
             foreground = np.asarray(self.mask(rgb))
         rows, cols = np.nonzero(foreground)
@@ -186,3 +188,19 @@ class Player:
         if link_pose:
             command = env.robot.link_action_to_tool(command)
         return command, None
+
+
+class OpenPIPlayer(Player):
+    """Anchor the first macro action to the command frame at reset."""
+
+    def reset(self, env: Environment, obs: dict) -> None:
+        command = env.state(obs).copy()
+        if self.research and not env.profile.base_joint:
+            # The historical command targets the link origin but uses the tool
+            # orientation. Its measured link quaternion is only a model input.
+            command[:3] = obs["link_pos"]
+            command[3:7] = obs["ee_quat"]
+        # The archived evaluator initializes its normalized command buffer to
+        # zero. Width is measured in metres and cannot be used as a setpoint.
+        command[-1] = 0.0 if self.research else env.robot.last_target[-1]
+        self.policy.reset(initial_action=command)

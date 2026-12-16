@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import gymnasium as gym
 import mujoco as mj
 import numpy as np
@@ -33,10 +35,14 @@ class Environment(gym.Env):
         observation_noise: float = 0,
         action_noise: float = 0,
         visual_randomization: bool = False,
+        research_visuals: bool = False,
+        robot_meshes: str | Path | None = None,
     ) -> None:
         if substeps < 1 or min(observation_noise, action_noise) < 0:
             raise ValueError("Expect positive substeps and nonnegative noise standard deviations")
         self.profile = PROFILES[task_id]
+        if research_visuals and (visual_randomization or self.profile.task != "PressButton"):
+            raise ValueError("Research visuals require PressButton without visual randomization")
         self.render_mode = render_mode
         self.substeps = substeps
         self.options = dict(drag=drag, wall_effect=wall_effect, ground_effect=ground_effect, saturation=saturation)
@@ -46,6 +52,8 @@ class Environment(gym.Env):
         self.observation_noise = observation_noise
         self.action_noise = action_noise
         self.visual_randomization = visual_randomization
+        self.research_visuals = research_visuals
+        self.robot_meshes = Path(robot_meshes) if robot_meshes is not None else None
         self.renderers: dict[int, mj.Renderer] = {}
         self.action_space = gym.spaces.Box(
             -np.inf, np.inf, shape=(12 if self.profile.base_joint else 8,), dtype=np.float32
@@ -77,7 +85,7 @@ class Environment(gym.Env):
             <headlight ambient=".42 .42 .42" diffuse=".55 .55 .55" specular=".15 .15 .15"/>
           </visual>
           <asset>
-            <texture name="tiles" type="2d" builtin="checker" width="256" height="256"
+            <texture name="tiles" type="{"cube" if self.research_visuals else "2d"}" builtin="checker" width="256" height="256"
                      rgb1=".27 .32 .36" rgb2=".31 .36 .40" mark="edge" markrgb=".45 .49 .52"/>
             <material name="floor" texture="tiles" texrepeat="1 1" texuniform="true"/>
           </asset>
@@ -85,17 +93,27 @@ class Environment(gym.Env):
             <light pos="0 -1 4" dir=".2 .15 -1" directional="true" diffuse=".55 .52 .48"/>
             <geom name="floor" type="plane" size="8 8 .1" material="floor"/>
             <camera name="scene" pos="-.9 -3.2 2" xyaxes=".86 -.51 0 .13 .22 .97" fovy="47"/>
-            {robot_xml(profile.robot, task.tool_xml)}
+            {robot_xml(profile.robot, task.tool_xml, show_proxies=self.robot_meshes is None)}
             {task.xml}
           </worldbody>
           <equality>{task.equality_xml}</equality>
         </mujoco>
         """
-        model = self.model = mj.MjModel.from_xml_string(xml)
+        if self.robot_meshes is None:
+            model = mj.MjModel.from_xml_string(xml)
+        else:
+            from .meshes import compile_model
+
+            model = compile_model(xml, profile.robot, self.robot_meshes)
+        self.model = model
         if self.visual_randomization:
             from .visuals import randomize_visuals
 
             randomize_visuals(model, seed)
+        if self.research_visuals:
+            from .research_visuals import apply_research_visuals
+
+            apply_research_visuals(model, seed)
         data = self.data = mj.MjData(model)
         self.robot = Robot(model, data, profile.robot, profile.controller, **self.options)
         self.robot.reset()
@@ -137,6 +155,8 @@ class Environment(gym.Env):
         action[3:7] /= np.linalg.norm(action[3:7])
         if self.action_noise:
             action[:3] += self.np_random.normal(scale=self.action_noise, size=3)
+        if self.task.fixed_gripper is not None:
+            action[-1] = self.task.fixed_gripper
         self.executed_action = action.copy()
         for _ in range(self.substeps):
             self.robot.apply(action, residual=residual)
@@ -157,6 +177,12 @@ class Environment(gym.Env):
             info["ever_achieved"] = self.achieved.copy()
         return self.observe(), 0.0, bool(success), timeout, info
 
+    def prepare_display(self, data: mj.MjData) -> None:
+        if self.robot_meshes is not None and self.profile.robot == "OmniHexa":
+            from .meshes import position_omni_jaw
+
+            position_omni_jaw(self.model, data)
+
     def render(self, camera: str = "scene", size: int = 384, *, depth: bool = False) -> np.ndarray:
         if size not in self.renderers:
             self.renderers[size] = mj.Renderer(self.model, height=size, width=size)
@@ -165,6 +191,7 @@ class Environment(gym.Env):
             renderer.enable_depth_rendering()
         else:
             renderer.disable_depth_rendering()
+        self.prepare_display(self.data)
         renderer.update_scene(self.data, camera=camera)
         return renderer.render()
 

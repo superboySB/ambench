@@ -58,7 +58,22 @@ def save(out: Path, step: int, model: dict, weights: dict, stats: dict, state: t
     temp.replace(out / "latest.npz")
 
 
+def jitter_rgb(rgb: jax.Array, key: jax.Array) -> jax.Array:
+    """Share lighting and colour changes across the frames of each observation."""
+    draws = jax.random.uniform(key, (len(rgb), 1, 1, 1, 7), minval=-1, maxval=1)
+    pixels = rgb.astype(jnp.float32)
+    gray = pixels.mean(axis=-1, keepdims=True)
+    saturated = pixels + 0.25 * draws[..., :1] * (pixels - gray)
+    gain = (1 + 0.28 * draws[..., 1:2]) * (1 + 0.12 * draws[..., 2:5])
+    changed = jnp.clip(saturated * gain + 15 * draws[..., 5:6], 0, 255)
+    return jnp.where(draws[..., 6:] < -0.6, pixels, changed)
+
+
 def train(args: argparse.Namespace) -> None:
+    if args.color_jitter and not args.image_size:
+        raise ValueError("Color jitter requires RGB observations")
+    if not np.isfinite(args.state_noise) or args.state_noise < 0:
+        raise ValueError("State noise must be finite and nonnegative")
     if args.stride < 1 or args.sample_stride < 1 or args.stride % args.sample_stride:
         raise ValueError("Native control stride must be a multiple of the stored frame stride")
     if min(args.batch_size, args.save_every, args.log_every, args.horizon) < 1 or args.lr <= 0:
@@ -66,10 +81,18 @@ def train(args: argparse.Namespace) -> None:
     args.out.mkdir(exist_ok=True, parents=True)
     if (args.out / "latest.npz").exists() and not args.resume:
         raise FileExistsError("Existing training run, use --resume or a new output directory")
-    data = Windows.read(args.dataset, args.policy, args.image_size, args.stride // args.sample_stride, args.horizon)
+    data = Windows.read(
+        args.dataset,
+        args.policy,
+        args.image_size,
+        args.stride // args.sample_stride,
+        args.horizon,
+        command_history=args.command_history,
+        sample_stride=args.sample_stride,
+    )
     cfg = Config(
         policy=args.policy,
-        dim=data.obs.shape[-1],
+        dim=data.target.shape[-1] - (2 if args.policy == "dp" else 0),
         width=args.width,
         horizon=args.horizon,
         execute=args.execute,
@@ -78,6 +101,7 @@ def train(args: argparse.Namespace) -> None:
         inference_steps=args.inference_steps,
         kl_weight=args.kl_weight,
         visual_plan=args.visual_plan,
+        command_history=args.command_history,
     )
     n_episodes = len(data.episode_ends)
     train_count = args.train_episodes if args.train_episodes is not None else max(1, int(0.8 * n_episodes))
@@ -90,6 +114,11 @@ def train(args: argparse.Namespace) -> None:
     if steps < 1:
         raise ValueError("Specify at least one training step")
     stats = normalize(data, end, cfg.policy)
+    if cfg.command_history:
+        # Suppress amplification of nearly constant quaternion components.
+        for start in (0, cfg.dim):
+            scale = stats["obs_scale"][start + 3 : start + 7]
+            np.maximum(scale, 0.01, out=scale)
     obs = (data.obs - stats["obs_mean"]) / stats["obs_scale"]
     target = (data.target - stats["target_mean"]) / stats["target_scale"]
     digest = hashlib.sha256()
@@ -117,6 +146,12 @@ def train(args: argparse.Namespace) -> None:
     # Preserve fingerprints for runs started before the optional image model.
     if not cfg.visual_plan:
         run["model"].pop("visual_plan")
+    if not cfg.command_history:
+        run["model"].pop("command_history")
+    if args.color_jitter:
+        run["color_jitter"] = True
+    if args.state_noise:
+        run["state_noise"] = args.state_noise
     fingerprint = hashlib.sha256(json.dumps(run, sort_keys=True).encode()).hexdigest()
     print(json.dumps({**run, "devices": str(jax.devices())}), flush=True)
 
@@ -153,6 +188,16 @@ def train(args: argparse.Namespace) -> None:
     def update(state: tuple, inputs: tuple, valid: jax.Array, step: jax.Array) -> tuple[tuple, jax.Array]:
         params, opt_state, ema, key = state
         key, subkey = jax.random.split(key)
+        if args.color_jitter:
+            subkey, image_key = jax.random.split(subkey)
+            inputs = (inputs[0], jitter_rgb(inputs[1], image_key), *inputs[2:])
+        if args.state_noise:
+            # Perturb normalized measurements only. Elapsed time and issued
+            # commands are known exactly, even when tracking is imperfect.
+            subkey, state_key = jax.random.split(subkey)
+            measured = inputs[0][..., : cfg.dim]
+            noise = args.state_noise * jax.random.normal(state_key, measured.shape)
+            inputs = (inputs[0].at[..., : cfg.dim].add(noise), *inputs[1:])
 
         def objective(weights: dict) -> jax.Array:
             values = loss(weights, cfg, *inputs[:4], subkey, training=True, endpoint=inputs[4])
@@ -217,6 +262,10 @@ def main() -> None:
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--policy", choices=("dp", "act"), required=True)
     parser.add_argument("--visual-plan", action="store_true", help="Image DP with auxiliary endpoint supervision")
+    parser.add_argument("--color-jitter", action="store_true", help="Vary lighting and saturation during RGB training")
+    parser.add_argument(
+        "--command-history", action="store_true", help="Include elapsed time and the last command in DP observations"
+    )
     budget = parser.add_mutually_exclusive_group()
     budget.add_argument("--steps", type=int, default=100)
     budget.add_argument("--epochs", type=int)
@@ -232,6 +281,9 @@ def main() -> None:
     parser.add_argument("--inference-steps", type=int, default=16)
     parser.add_argument("--kl-weight", type=float, default=10)
     parser.add_argument("--lr", type=float, default=3e-4)
+    parser.add_argument(
+        "--state-noise", type=float, default=0, help="Training noise in normalized measured-state units"
+    )
     parser.add_argument("--log-every", type=int, default=100)
     parser.add_argument("--save-every", type=int, default=5000)
     parser.add_argument("--resume", action="store_true")

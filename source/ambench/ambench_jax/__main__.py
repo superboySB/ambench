@@ -9,12 +9,12 @@ from contextlib import ExitStack
 from dataclasses import replace
 from pathlib import Path
 
-import imageio.v2 as imageio
+import av
 import numpy as np
 
 from . import PROFILES, PROMPTS
 from .env import Environment
-from .policy import Player, PressMotion, VisualServo
+from .policy import OpenPIPlayer, Player, PressMotion, VisualServo
 from .recording import Recorder
 
 DEFAULT = "PressButton-Am-UAQuad-Abs-PID-Direct-v0"
@@ -36,7 +36,9 @@ def make_player(args: argparse.Namespace) -> Player:
         from ambench_jax_learn import OpenPIPolicy
 
         host, port = args.openpi.rsplit(":", 1)
-        policy = OpenPIPolicy(host, int(port), args.prompt or PROMPTS[PROFILES[args.task].task])
+        prompt = args.prompt or PROMPTS[PROFILES[args.task].task]
+        policy = OpenPIPolicy(host, int(port), prompt, execute=args.execute or 8, seed=args.policy_seed)
+        return OpenPIPlayer(policy, args.research_state, args.size)
     if args.detector:
         from ambench_jax_learn.detector import load_mask
 
@@ -58,14 +60,19 @@ def evaluate(env: Environment, player: Player, args: argparse.Namespace, seed: i
         tracking = Tracking(env, args.out / label)
     with ExitStack() as stack:
         videos = {}
-        for name in args.video:
-            videos[name] = stack.enter_context(
-                imageio.get_writer(args.out / f"{label}-{name}.mp4", fps=30, codec="libx264", macro_block_size=1)
-            )
+        video_size = getattr(args, "video_size", None) or args.size
+        # In-process encoding avoids forking an initialized JAX runtime.
+        for name in dict.fromkeys(args.video):
+            output = stack.enter_context(av.open(str(args.out / f"{label}-{name}.mp4"), mode="w"))
+            stream = output.add_stream("libx264", rate=30, options={"preset": "veryfast"})
+            stream.codec_context.width = stream.codec_context.height = video_size
+            stream.codec_context.pix_fmt = "yuv420p"
+            videos[name] = (output, stream)
         while True:
             if env.steps % 4 == 0:
-                for name, writer in videos.items():
-                    writer.append_data(env.render(name, args.size))
+                for name, (output, stream) in videos.items():
+                    frame = av.VideoFrame.from_ndarray(env.render(name, video_size), format="rgb24")
+                    output.mux(stream.encode(frame))
             action, residual = player.act(env, obs)
             if recording:
                 recording.append(obs, action, residual)
@@ -76,6 +83,8 @@ def evaluate(env: Environment, player: Player, args: argparse.Namespace, seed: i
             errors.append(float(np.linalg.norm(env.executed_action[:3] - measured)))
             if env.ended or (args.steps and env.steps >= args.steps):
                 break
+        for output, stream in videos.values():
+            output.mux(stream.encode())
     if recording and success:
         recording.save_success()
     row = dict(
@@ -102,14 +111,16 @@ def main() -> None:
     parser.add_argument("--steps", type=int, help="Cap simulation steps per episode")
     parser.add_argument("--out", type=Path)
     parser.add_argument("--video", nargs="+", choices=("ee", "base", "scene"), default=[])
+    parser.add_argument("--video-size", type=int, help="Square video resolution, defaults to --size")
     cameras = parser.add_mutually_exclusive_group()
     cameras.add_argument("--no-rgb", action="store_true")
     cameras.add_argument("--base-rgb", action="store_true", help="Record synchronized base and wrist RGB")
     parser.add_argument("--raw-axes", action="store_true", help="Interpret joystick as centered 6-axis input in play")
     parser.add_argument("--size", type=int, default=384)
+    parser.add_argument("--robot-meshes", type=Path, help="Directory of converted Scorpion visual meshes")
     parser.add_argument("--substeps", type=int, default=2)
     parser.add_argument("--policy-seed", type=int, default=42)
-    parser.add_argument("--execute", type=int, help="Override the number of ACT/DP actions executed before replanning")
+    parser.add_argument("--execute", type=int, help="Number of ACT, DP or OpenPI actions executed before replanning")
     parser.add_argument("--low-level", type=Path, help="Track --motion waypoints with a BPTT servo checkpoint")
     parser.add_argument("--detector", type=Path, help="Use a learned wrist foreground model with --motion or --servo")
     parser.add_argument("--research-state", action="store_true", help="Original link-frame EE dataset")
@@ -120,7 +131,10 @@ def main() -> None:
     modes.add_argument("--motion", type=Path)
     modes.add_argument("--checkpoint", help="Local ACT/DP checkpoint or HTTP policy URL")
     modes.add_argument("--openpi", help="OpenPI host:port")
-    for flag in ("saturation", "drag", "ground-effect", "wall-effect", "visual-randomization"):
+    appearance = parser.add_mutually_exclusive_group()
+    appearance.add_argument("--visual-randomization", action="store_true")
+    appearance.add_argument("--research-visuals", action="store_true", help="Approximate historical PressButton colors")
+    for flag in ("saturation", "drag", "ground-effect", "wall-effect"):
         parser.add_argument("--" + flag, action="store_true")
     parser.add_argument("--action-noise", type=float, default=0.0)
     parser.add_argument("--observation-noise", type=float, default=0.0)
@@ -135,6 +149,8 @@ def main() -> None:
         return
     if args.episodes < 1 or (args.steps is not None and args.steps < 1) or args.task not in PROFILES:
         parser.error("Use a registered task and positive episode and step counts")
+    if args.research_visuals and (args.command == "matrix" or PROFILES[args.task].task != "PressButton"):
+        parser.error("--research-visuals requires an individual PressButton task")
     if (args.command == "record" or args.video or args.tracking) and not args.out:
         parser.error("Recording requires --out")
     if args.command == "play" and (args.tracking or args.video):
@@ -145,10 +161,15 @@ def main() -> None:
         parser.error("--detector requires a visual servo or goal-conditioned motion policy")
     if args.low_level and not args.motion:
         parser.error("--low-level requires a --motion checkpoint")
-    if args.execute is not None and (not args.checkpoint or args.execute < 1):
-        parser.error("--execute requires a positive step count and an ACT/DP --checkpoint")
-    if args.size < 1 or args.size > 1280 or (args.video and args.size % 2):
-        parser.error("Size must be in [1, 1280], and even when saving video")
+    if args.execute is not None and (not (args.checkpoint or args.openpi) or args.execute < 1):
+        parser.error("--execute requires a positive step count and --checkpoint or --openpi")
+    if not 1 <= args.size <= 1280:
+        parser.error("Size must be in [1, 1280]")
+    if args.video_size is not None and not args.video:
+        parser.error("--video-size requires --video")
+    video_size = args.size if args.video_size is None else args.video_size
+    if args.video and (not 2 <= video_size <= 1280 or video_size % 2):
+        parser.error("Video size must be even and in [2, 1280]")
     if args.out:
         args.out.mkdir(parents=True, exist_ok=True)
     options = {
@@ -166,6 +187,8 @@ def main() -> None:
             "acceleration_limit",
             "ik",
             "visual_randomization",
+            "research_visuals",
+            "robot_meshes",
         )
     }
     player = make_player(args)
@@ -206,6 +229,14 @@ def main() -> None:
             summary["detector_sha256"] = hashlib.sha256(args.detector.read_bytes()).hexdigest()
         if args.low_level:
             summary["low_level_sha256"] = hashlib.sha256(args.low_level.read_bytes()).hexdigest()
+        if args.openpi:
+            summary["openpi"] = {
+                "server": player.policy.metadata,
+                "episode_seed": player.policy.episode_seed,
+                "execute": player.policy.execute,
+                "stride": player.policy.stride,
+                "prompt": player.policy.prompt,
+            }
         report = dict(config=vars(args), summary=summary, results=results)
         (args.out / "results.json").write_text(json.dumps(report, default=str, indent=2) + "\n")
 

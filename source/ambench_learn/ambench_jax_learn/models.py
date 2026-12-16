@@ -26,6 +26,7 @@ class Config:
     inference_steps: int = 16
     kl_weight: float = 10.0
     visual_plan: bool = False
+    command_history: bool = False
 
     def __post_init__(self) -> None:
         if self.policy not in ("act", "dp") or self.dim not in (8, 12):
@@ -38,6 +39,8 @@ class Config:
             raise ValueError("Set image size to 0 for state only, or at least 16 for RGB")
         if self.visual_plan and (self.policy != "dp" or not self.image_size):
             raise ValueError("Visual planning requires DP with wrist images")
+        if self.command_history and self.policy != "dp":
+            raise ValueError("Command history requires DP")
 
     @property
     def channels(self) -> int:

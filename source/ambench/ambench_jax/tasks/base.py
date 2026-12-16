@@ -31,6 +31,7 @@ class Task(ABC):
     """One sampled scene. Construct a new task and model to change the seed."""
 
     duration = 20.0
+    fixed_gripper: float | None = None
     tool_xml = ""
     equality_xml = ""
     xml: str

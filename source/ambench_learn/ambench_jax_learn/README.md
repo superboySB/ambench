@@ -18,6 +18,8 @@
 
 合并时在 `--input` 后按顺序列出多个 NPZ 目录或导出的会话目录。导出器要求任务和图像尺寸一致，拒绝重复的原录制文件。输出目录包含 `lerobot/`、`episode_outcomes.json` 与 `checksums.json`。图像为 Parquet 内嵌的无损 PNG，`control.residual` 单独保留低层三维修正量。每条轨迹有单独的统计和全局帧索引。仅训练状态模型时，录制可加 `--no-rgb`，训练加 `--image-size 0`。
 
+录制中断时可按[轨迹恢复说明](RECOVERY.md)从仍然完整的内嵌图像或纯状态 Parquet 分片中取回有成功记录的轨迹。恢复程序保留原会话，在新路径重建元数据。完整归档可以用 `python -m ambench_jax.demos` 并行缩放腕部图像。它先读取每个分片的轨迹索引，支持一份文件含多条轨迹，或同一条轨迹跨多份文件。
+
 ## 可选 UMI Zarr v2 数据交换
 
 ```bash
@@ -50,6 +52,8 @@
 - ACT 使用条件 VAE、Transformer 动作查询和带掩码的 L1 与 KL 损失。推理固定零潜变量，按 SLERP 将动作还原到原生频率。
 - 两者默认采用可训练的紧凑卷积视觉编码器和完整实测状态。架构、归一化、观测处理与历史预训练视觉骨干有所不同。原 Torch 权重不能直接载入，两个模型的验证损失也不适合互相比较。
 - DP 加 `--visual-plan` 时，网络在原图分辨率上学习八张空间注意力图，提取坐标的一、二阶矩和区域大小。辅助目标为示范最后一次实测位置与当前实测位置之差，按训练集逐轴标准差缩放。训练损失是干净动作序列的均方误差加 0.1 倍的辅助均方误差。每批约四分之一的窗口从最大噪声步去噪，减小模型依赖输入动作的倾向。推理仅使用两帧图像和本体状态。DDIM 根据预测的干净动作反算噪声，不使用终点标签、标定参数或按钮颜色规则。这个选项需要 RGB，无法与 ACT 或纯状态模型组合。
+- DP 加 `--command-history` 时，每帧在实测状态后追加上一次发出的动作和回合时间，8 维 EE 变为 17 维，12 维 BaseJoint 变为 25 维。第 0 帧用当前实测姿态和零夹爪命令初始化。以最近一次已发指令为起点，预测每段最后一个控制步的目标。在 120 Hz 原始数据上以步幅 6 训练时，目标索引是 5、11、…、95。部署将前 8 个目标插值成 48 步，下一窗口从已发出的第 48 步接续。该选项可叠加 `--visual-plan`，也可用于纯状态 DP。
+- 训练 RGB 模型时可加 `--color-jitter`。每个样本的历史图像使用相同的随机饱和度、曝光、通道增益与亮度偏移，约 20% 保留原色。可另加 `--state-noise 0.12`，对归一化后的实测状态加入标准差 0.12 的独立高斯噪声，不扰动历史指令或计时。两种增强只在训练阶段启用。随机状态和训练配置均参与断点恢复。
 - 默认将按文件名自然排序或 LeRobot 索引排列的前 80% 轨迹用于训练，至少使用一条。其余整条留作验证。只有一条时，日志不含验证指标。输入数据会按选定分辨率整体缓存到内存。
 - `--train-episodes 80` 明确选择前 80 条。DP 长训可用 `--epochs 40 --batch-size 64`，ACT 可用 `--steps 40000 --batch-size 8`。短训和长训各用新目录。GPU 训练在 `./am` 后加 `--gpu <空闲卡号>`。
 - `config.json` 保存训练配置和输入摘要，`metrics.jsonl` 保存训练损失及每个保存点的全量留出损失。`latest.npz` 指向最近的完整快照。将同一命令附加 `--resume` 可恢复参数、优化器、EMA 和随机状态。输入摘要、数据划分与原始步数预算必须一致。
@@ -67,6 +71,8 @@
 只比较指定快照时，在 `--checkpoints` 后列出同一轮训练的文件路径。加 `--require-eight` 可要求恰好八个候选，例如 ACT 训练 40000 步且每 5000 步保存一次。没有验证集时跳过损失排序。每个候选复用相同的十个场景种子和固定策略种子（默认 42），依次按成功数降序、验证损失升序、训练步数降序、SHA256 升序排序。终评种子区间必须与筛选区间互斥，录制时也请避开这两段种子。
 
 `selection.json` 保存候选清单及逐次筛选结果。进入终评前程序复制胜出的 `selected.npz`，将快照和筛选报告的摘要写入 `locked.json`。随后仅对该快照进行 30 次终评。`results.json` 保存锁定文件摘要、每次成功与超时、跟踪误差及汇总。输出目录必须是新路径。加 `--steps 2 --selection-episodes 1 --final-episodes 1` 只用于流程检查，提前截断的回合单独计入 `capped`。
+
+终评可加 `--final-video scene base ee --video-size 192`。编码使用进程内 PyAV，输出 30 fps 的 H.264，分辨率必须为偶数。策略仍按 `--size` 渲染。用 `./am python -m ambench_jax.playback --input outputs/press-dp-selection --gif` 创建本地回放页面。
 
 ## 远程 ACT 和 DP
 
@@ -131,7 +137,7 @@ manifest=/data/checkpoints/provenance/pi05_am_bench_multitask_openpi_original_20
 docker run --rm --init --network host --user "$(id -u):$(id -g)" \
   --gpus device=7 -v "$PWD/source:/work/source:ro" -v "$PWD/outputs/openpi:/data" \
   -e HOME=/data/home -e TMPDIR=/data/tmp -e JAX_PLATFORMS=cuda,cpu ambench:openpi \
-  -m ambench_learn.policies.pi.serve --manifest "$manifest" --host 127.0.0.1 --port 18137
+  -m ambench_jax_learn.seeded_openpi --manifest "$manifest" --host 127.0.0.1 --port 18137
 
 # 本机，单独的终端
 ssh -N -L 127.0.0.1:18137:127.0.0.1:18137 tencent-231
@@ -161,14 +167,18 @@ docker load -i "$archive/images/ambench-policy-3c5858e7ea74ed6b.tar.zst"
 "$runner" pi0 7 "$archive" outputs/openpi-pi0 --matched
 ```
 
-在本机保持上文的 SSH 隧道。每次只连一项服务，先等待服务打印 `server listening`。保持独立的服务进程和输出目录，避免混用模型或沿用采样随机状态。
+在本机保持上文的 SSH 隧道。每次只连一项服务，先等待服务打印 `server listening`。同一服务只接一个客户端，避免不同客户端交错使用同一个采样器。原始实验协议为每个试次重启服务。
 
 ```bash
 variant=pi05  # 第二次改成 pi0
 ./am --host-network eval --task PressButton-Am-UAQuad-Abs-PID-Direct-v0 \
   --openpi 127.0.0.1:18137 --research-state --prompt 'press the button' \
-  --seed 42 --episodes 1 --size 384 --out "outputs/learn-${variant}-seed42"
+  --seed 42 --policy-seed 42 --execute 8 --episodes 1 --size 384 --out "outputs/seeded-${variant}-seed42"
 ```
+
+新入口复用原训练清单和服务端校验。客户端在每回合首次请求时将 `--policy-seed` 发给支持该字段的服务端，重置 JAX 采样密钥。后续每个动作窗口沿用连续的随机序列。环境种子 `--seed` 独立。`results.json` 的 `summary.openpi` 包含服务端元数据、提示词、步幅、执行长度和每回合采样种子。未声明重置能力的旧服务端仍可连接，此时采样种子记作 `null`。
+
+原始 UAQuad 训练数据使用 `press the button`，腕部单相机、连杆原点、实测连杆 WXYZ 和两指开口之和。服务端将位姿变换到局部坐标系，模型只看到零位置、单位姿态、夹爪宽度、图像及语言条件。服务端返回的绝对动作已包含世界系连杆目标和任务系指令姿态。客户端只将位置平移到工具中心。首次插值从复位时的连杆位置、工具姿态和归一化夹爪指令 0 开始，此后从上次指令插值。每步执行时间为 1/120 秒。
 
 ### 本次验证边界
 
@@ -179,6 +189,50 @@ variant=pi05  # 第二次改成 pi0
 | π₀ | 超时 | 0.145403 m | `61438aac70a289198bf25841a7952adfe485e1400879410cf1b20a60bf5f0c62` |
 | π₀.₅ | 超时 | 0.127355 m | `d808c28025a812c84d567f4f80bb95d6c17e37651dd8e84f9f94b880ca527ab5` |
 
-两条试次都没有按下按钮，样本不足以比较精度。π₀.₅ 首次使用混合 CUDA 用户态库时在首次推理退出 139，改为仅挂载对应驱动库后两条闭环均正常完成。历史模型闭环使用已归档的策略镜像。新 OpenPI 镜像在本地另行构建，已通过两种配置加载、JAX 0.5.3 GPU 计算和训练与服务入口帮助检查。新镜像未执行大模型训练或加载原始权重。
+两条试次都没有按下按钮，样本不足以比较精度。上表记录的是修正前的协议（客户端及启动脚本见提交 `2b92b97`）。旧服务工厂使用默认 JAX 密钥 0，旧客户端首 6 帧保持首个预测指令。
+
+修正服务端种子与首段插值后，使用相同归档模型和上文的 Docker 启动脚本，改用 CPU 执行 JAX。在两张 GPU 都忙时，可以分配互不重叠的 CPU 核并使用两个端口。以下 CPU 编号适用于本次 256 核服务器，应先用 `lscpu` 核对可用编号。分别在两个服务器终端启动。
+
+```bash
+"$runner" pi05 cpu "$archive" outputs/cpu-pi05 --cpu-list 80-103 --port 18137
+"$runner" pi0  cpu "$archive" outputs/cpu-pi0  --cpu-list 192-215 --port 18138
+```
+
+按[网格转换说明](../../ambench/ambench_jax/assets/README.md#原始本体网格)在本机生成网格。在本机单独打开 SSH 隧道，再启动客户端。
+
+```bash
+ssh -N -L 127.0.0.1:18137:127.0.0.1:18137 -L 127.0.0.1:18138:127.0.0.1:18138 tencent-231
+
+# 在另一个本机终端执行
+for pair in pi05-18137 pi0-18138; do
+  ./am --host-network eval --openpi "127.0.0.1:${pair#*-}" --research-state \
+    --prompt 'press the button' --seed 42 --policy-seed 42 --execute 8 --size 384 \
+    --robot-meshes outputs/scorpion-meshes --out "outputs/seeded-${pair%-*}-mesh-seed42"
+done
+```
+
+这次两份 `results.json` 确认了 20,000 次训练更新、原清单 SHA-256 和本轮采样种子 42。启用原始本体网格后，π₀ 与 π₀.₅ 均在 2,400 步超时，跟踪 RMSE 分别为 154.0 和 113.5 mm。原训练集首条轨迹与 MuJoCo 复位连杆状态一致，原始网格改善了手指轮廓，墙面、标记颜色与光照仍有差别。
+
+再加上近似历史配色后，种子 42、每次执行 8 步时，π₀ 和 π₀.₅ 仍超时，跟踪 RMSE 分别为 131.7 和 101.3 mm。保留相同权重、采样种子与画面，改成每次执行 16 步，在 42 测试后再追加 43、44。下表按每回合 120 Hz 控制步计数。该对照改变了重规划频率，样本量不足以外推总体成功率。
+
+| 归档模型 | 种子 42 | 种子 43 | 种子 44 | 成功 |
+| --- | --- | --- | --- | ---: |
+| π₀ | 1,408 步 | 2,400 步超时 | 1,178 步 | 2/3 |
+| π₀.₅ | 1,582 步 | 1,327 步 | 1,171 步 | 3/3 |
+
+```bash
+for pair in pi05-18137 pi0-18138; do
+  for k in 8 16; do
+    episodes=1
+    if [[ $k == 16 ]]; then episodes=3; fi
+    ./am --host-network eval --openpi "127.0.0.1:${pair#*-}" --research-state \
+      --prompt 'press the button' --policy-seed 42 --seed 42 --episodes "$episodes" \
+      --execute "$k" --size 384 --research-visuals --robot-meshes outputs/scorpion-meshes \
+      --out "outputs/replication-${pair%-*}-k$k"
+  done
+done
+```
+
+π₀.₅ 首次使用混合 CUDA 用户态库时在首次推理退出 139，改为仅挂载对应驱动库后两条闭环均正常完成。历史模型闭环使用已归档的策略镜像。新 OpenPI 镜像在本地另行构建，已通过两种配置加载、JAX 0.5.3 GPU 计算和训练与服务入口帮助检查。新镜像未执行大模型训练或加载原始权重。
 
 本地还通过了 ACT 和 DP 的训练、断点续训、推理与 HTTP 传输测试，以及合并、失败样本拒绝和校验和测试。合成样本的 v3 和 v2.1 Parquet 已用 Hugging Face Datasets 4.1.1 解码。80 条 384×384 的合成轨迹转换后通过原训练入口的 `dataset_proof` 格式校验。UAQuad PressButton 的 32×32 腕部 RGB 演示在 seed 42 完成 1,111 步，存为 v3 后重放仍成功，记录与重放的状态最大绝对差值约为 2.43×10⁻⁷。尚未使用上游 LeRobot 全套 API 验收这些新导出。

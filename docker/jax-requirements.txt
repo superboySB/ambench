@@ -8,8 +8,6 @@ gymnasium==1.4.0
 pillow==13.0.0
 pyarrow==26.0.1
 av==19.1.0
-imageio==2.38.2
-imageio-ffmpeg==0.8.2
 pytest==9.0.3
 ruff==0.14.10
 websockets==15.0.1

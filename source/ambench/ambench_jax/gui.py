@@ -204,6 +204,7 @@ def play(
             display.qvel[:] = frame.velocity
             display.time = index / HZ
             mj.mj_forward(env.model, display)
+            env.prepare_display(display)
             if follow:
                 cam.lookat[:] = frame.point + [0.25, 0.0, 0.0]
             fixed = cameras[view]

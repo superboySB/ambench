@@ -50,6 +50,22 @@ def test_hexa_throw_reaches_bin(profile: str) -> None:
         assert info["subtasks"] == {"ball_released": True, "ball_delivered": True}
 
 
+@pytest.mark.parametrize("seed", [43, 44])
+def test_uahexa_lifts_lever_with_limited_arm_torque(seed: int) -> None:
+    with Environment("PullLever-Am-UAHexa-Abs-PID-Direct-v0") as env:
+        env.reset(seed=seed)
+        arm = env.robot.rates[: len(env.robot.arm)]
+        lever = env.data.joint("lever_joint")
+        assert lever.qpos[0] == 0.0
+        while not env.ended:
+            _, _, success, timeout, info = env.step(env.expert())
+            assert np.max(np.abs(env.data.qfrc_applied[arm])) <= 20.0
+            assert lever.qfrc_applied[0] == 0.0
+        assert success and not timeout
+        assert lever.qpos[0] > np.deg2rad(40)
+        assert info["subtasks"] == {"lever_engaged": True, "lever_pulled": True}
+
+
 def test_button_requires_four_mm_travel() -> None:
     env = Environment("PressButton-Am-UAQuad-Abs-PID-Direct-v0")
     env.reset(seed=31)
@@ -90,6 +106,21 @@ def test_joint_progress(family, joint, start, threshold, inclusive, engaged, com
     env.close()
 
 
+@pytest.mark.parametrize("robot", ["EE", "FAHexa", "UAHexa", "OmniHexa", "UAQuad"])
+def test_pull_lever_reset_and_first_command(robot: str) -> None:
+    with Environment(f"PullLever-Am-{robot}-Abs-PID-Direct-v0") as env:
+        obs, _ = env.reset(seed=21)
+        identity = [1.0, 0.0, 0.0, 0.0]
+        roll = np.array([1.0, 1.0, 0.0, 0.0]) / np.sqrt(2)
+        np.testing.assert_allclose(obs["base_quat"], roll if robot == "EE" else identity, atol=1e-6)
+        if robot in {"FAHexa", "UAHexa"}:
+            assert env.data.joint("arm_link4_roll_joint").qpos[0] == pytest.approx(np.pi / 2)
+        expected = roll if robot in {"EE", "FAHexa", "UAHexa"} else identity
+        np.testing.assert_allclose(obs["ee_quat"], expected, atol=1e-5)
+        np.testing.assert_allclose(env.expert()[3:7], obs["ee_quat"], atol=1e-6)
+        assert env.data.joint("lever_joint").qpos[0] == 0.0
+
+
 @pytest.mark.parametrize("outside", ([0.031, 0.0, 0.0], [0.0, 0.06, 0.06]))
 def test_inspection_hold_counts_distinct_frames(outside) -> None:
     env = Environment("NDT-Am-EE-Abs-PID-Direct-v0")
@@ -110,6 +141,30 @@ def test_inspection_hold_counts_distinct_frames(outside) -> None:
     assert env.task.success(env.model, env.data) == (False, {"inspection_target_held": False})
     assert env.task.count == 1
     env.close()
+
+
+@pytest.mark.parametrize(
+    ("robot", "mount"),
+    (
+        ("EE", [0.18, 0.0, 0.0]),
+        ("UAHexa", [0.18, 0.0, 0.0]),
+        ("FAHexa", [0.18, 0.0, 0.0]),
+        ("UAQuad", [0.011, -0.032, -0.135]),
+        ("OmniHexa", [0.0, 0.0, 0.320925]),
+    ),
+)
+def test_wipe_attachment_and_gripper_override(robot: str, mount: list[float]) -> None:
+    with Environment(f"WipeWindow-Am-{robot}-Abs-PID-Direct-v0") as env:
+        command = env.expert()
+        assert command[-1] == pytest.approx(-0.6)
+        command[-1] = 1.0
+        env.step(command)
+        assert command[-1] == 1.0
+        assert env.executed_action[-1] == pytest.approx(-0.6)
+        ee = env.robot.link
+        offset = ee.xmat.reshape(3, 3).T @ (env.data.geom("sponge").xpos - ee.xpos)
+        np.testing.assert_allclose(offset, mount, atol=1e-9)
+        assert env.model.body("sponge_mount").mass[0] == pytest.approx(0.05)
 
 
 def test_wipe_requires_force_and_proximity_after_grace_period() -> None:

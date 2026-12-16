@@ -31,6 +31,8 @@ class Recorder:
     def append(self, obs: dict, action: np.ndarray, residual: np.ndarray | None) -> None:
         self.states.append(self.env.state(obs))
         self.actions.append(action.copy())
+        if self.env.task.fixed_gripper is not None:
+            self.actions[-1][-1] = self.env.task.fixed_gripper
         self.corrections.append(np.zeros(3) if residual is None else residual.copy())
         if self.images is not None:
             self.images[self.env.steps] = self.env.render("ee", self.size)
@@ -48,6 +50,10 @@ class Recorder:
             observation_noise=env.observation_noise,
             visual_randomization=env.visual_randomization,
         )
+        if env.robot_meshes is not None:
+            options["robot_meshes"] = str(env.robot_meshes)
+        if env.research_visuals:
+            options["research_visuals"] = True
         payload = dict(
             state=np.float32(self.states),
             action=np.float32(self.actions),

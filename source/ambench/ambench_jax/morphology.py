@@ -236,15 +236,19 @@ def _airframe(robot: str) -> str:
     return ET.tostring(base, encoding="unicode")
 
 
-def robot_xml(robot: str, tool_xml: str = "") -> str:
+def robot_xml(robot: str, tool_xml: str = "", *, show_proxies: bool = True) -> str:
     """Return a worldbody child with the task fixture attached at the grasp center.
 
     The enclosing MJCF must use compiler angle="radian". All contacts and
     inertias are SI. Task geoms mounted to the tool use contype 2 and conaffinity 1.
     """
     template = _airframe(robot)
-    if not tool_xml:
+    if not tool_xml and show_proxies:
         return template
     body = ET.fromstring(template)
+    if not show_proxies:
+        # Hide only the robot. The task's attached tool remains visible.
+        for geom in body.iter("geom"):
+            geom.set("rgba", "0 0 0 0")
     body.find(".//body[@name='tool']").extend(ET.fromstring(f"<fixture>{tool_xml}</fixture>"))
     return ET.tostring(body, encoding="unicode")

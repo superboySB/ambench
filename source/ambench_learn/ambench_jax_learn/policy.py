@@ -58,7 +58,8 @@ class Policy:
         cfg = self.cfg
         history = 2 if cfg.policy == "dp" else 1
         image_shape = (cfg.image_size, cfg.image_size, 3) if cfg.image_size else (0,)
-        if obs.shape != (history, cfg.dim) or obs.dtype != np.float32 or not np.isfinite(obs).all():
+        obs_dim = 2 * cfg.dim + 1 if cfg.command_history else cfg.dim
+        if obs.shape != (history, obs_dim) or obs.dtype != np.float32 or not np.isfinite(obs).all():
             raise ValueError("Invalid observation history")
         if images.shape != (history, *image_shape) or images.dtype != np.uint8:
             raise ValueError("Invalid RGB history")
@@ -73,7 +74,8 @@ class Policy:
         target = pred * self.stats["target_scale"] + self.stats["target_mean"]
         if not np.isfinite(target).all():
             raise FloatingPointError("Policy returned a nonfinite action")
-        return absolute(obs[-1], target, six_d=cfg.policy == "dp")
+        anchor = obs[-1, cfg.dim : -1] if cfg.command_history else obs[-1]
+        return absolute(anchor, target, six_d=cfg.policy == "dp")
 
     def act(self, state: np.ndarray, rgb: np.ndarray | None = None) -> np.ndarray:
         cfg = self.cfg
@@ -82,6 +84,12 @@ class Policy:
             if state.shape != (cfg.dim,) or not np.isfinite(state).all():
                 raise ValueError(f"Expected finite state of shape ({cfg.dim},)")
             state[3:7] = rotations(state).as_quat(canonical=True)[0, [3, 0, 1, 2]]
+            if cfg.command_history:
+                previous = state.copy() if self.previous is None else self.previous.copy()
+                if self.previous is None:
+                    previous[-1] = 0.0
+                previous[3:7] = rotations(previous).as_quat(canonical=True)[0, [3, 0, 1, 2]]
+                state = np.concatenate((state, previous, np.float32([self.tick / 120]))).astype(np.float32)
             image = np.empty((0,), np.uint8)
             if self.needs_rgb:
                 if rgb is None:
@@ -93,7 +101,9 @@ class Policy:
                     self.history.append((state, image))
                 obs, images = (np.stack(x) for x in zip(*self.history, strict=True))
                 actions = self.chunk(obs, images, int(self.rng.integers(2**32)))
-                if cfg.policy == "act":
+                if cfg.command_history:
+                    plan = interpolate(actions[: cfg.execute], cfg.stride, state[cfg.dim : -1])
+                elif cfg.policy == "act":
                     anchor = actions[0] if self.previous is None else self.previous
                     plan = interpolate(actions[: cfg.execute], cfg.stride, anchor)
                 else:
@@ -107,7 +117,7 @@ class Policy:
 class OpenPIPolicy:
     """Query the existing JAX π₀ or π₀.₅ AM-Bench server over its native WebSocket."""
 
-    def __init__(self, host: str, port: int, prompt: str, stride: int = 6, execute: int = 8) -> None:
+    def __init__(self, host: str, port: int, prompt: str, stride: int = 6, execute: int = 8, seed: int = 42) -> None:
         from websockets.sync.client import connect
 
         self.prompt = prompt
@@ -115,13 +125,17 @@ class OpenPIPolicy:
         self.execute = execute
         if not prompt or stride < 1 or execute < 1:
             raise ValueError("OpenPI requires a prompt and positive stride and execution length")
+        if not 0 <= seed < 2**32:
+            raise ValueError("OpenPI requires an unsigned 32-bit seed")
         self.client = connect(f"ws://{host}:{port}", compression=None, proxy=None, ping_timeout=300)
         self.metadata = msgpack.unpackb(self.client.recv(timeout=30))
+        self.episode_seed = seed if self.metadata.get("supports_episode_seed") else None
         self.reset()
 
     def reset(self, initial_action: np.ndarray | None = None) -> None:
         self.pending: deque[np.ndarray] = deque()
         self.previous = initial_action
+        self.first_query = True
 
     @property
     def needs_rgb(self) -> bool:
@@ -132,16 +146,29 @@ class OpenPIPolicy:
             state = np.asarray(state, dtype=np.float32)
             if state.shape not in ((8,), (12,)) or rgb is None:
                 raise ValueError("OpenPI requires EE or BaseJoint state and EE RGB")
+            if not np.isfinite(state).all() or np.linalg.norm(state[3:7]) < 1e-6:
+                raise ValueError("Invalid OpenPI state")
             body = "ee" if len(state) == 8 else "base"
+            representation = self.metadata.get("action_representation")
+            if representation in ("ee_local_relative", "base_joint_relative") and not representation.startswith(body):
+                raise ValueError("OpenPI server and environment use different action representations")
+            image = np.asarray(rgb)
+            if image.ndim != 3 or image.shape[2] < 3:
+                raise ValueError("Expected HWC RGB or RGBA image")
+            image = image[..., :3]
+            if np.issubdtype(image.dtype, np.floating):
+                image = np.clip(image, 0, 1) * 255
             request = {
                 "prompt": self.prompt,
-                "am_bench/ee_image": np.asarray(rgb, dtype=np.uint8),
+                "am_bench/ee_image": np.ascontiguousarray(image, dtype=np.uint8),
                 "am_bench/gripper_width": state[-1:],
                 f"am_bench/{body}_pos": state[:3],
                 f"am_bench/{body}_quat": state[3:7],
             }
             if body == "base":
                 request["am_bench/arm_joint_pos"] = state[7:11]
+            if self.first_query and self.episode_seed is not None:
+                request["am_bench/inference_seed"] = self.episode_seed
             # The OpenPI wire protocol carries contiguous numeric buffers in MsgPack
             # maps with binary field names. Only the actions response is needed.
             message = {
@@ -164,6 +191,7 @@ class OpenPIPolicy:
                 raise ValueError("Invalid OpenPI action chunk")
             anchor = actions[0] if self.previous is None else self.previous
             self.pending.extend(interpolate(actions, self.stride, anchor))
+            self.first_query = False
         self.previous = self.pending.popleft()
         return self.previous.copy()
 

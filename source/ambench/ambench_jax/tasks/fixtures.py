@@ -176,18 +176,29 @@ class PullLever(WallTask):
         )
 
     def reset(self, model: mj.MjModel, data: mj.MjData) -> None:
+        # The lever profiles roll the standalone EE or hexa wrist by 90°.
+        # Start the commanded path at the actual reset orientation.
+        if self.robot == "EE":
+            data.joint("airframe").qpos[3:] = rotation(0, np.pi / 2)
+        elif self.robot in {"FAHexa", "UAHexa"}:
+            data.joint("arm_link4_roll_joint").qpos[0] = np.pi / 2
+        mj.mj_forward(model, data)
         super().reset(model, data)
+        self.trajectory.actions[0][3:7] = data.body("tool").xquat
         # Approach the underside of the crossbar. The palm, 88 mm behind
         # the grasp center, can transmit more torque than the finger pads.
         self.radius = 0.19 if self.underactuated else 0.212
         self.drop = 0.065
+        self.lateral = 0.045
+        self.wall_pitch = 2 * np.arcsin(self.wall_quat[2])
         t1, self.contact_frame = 450, 700
         if self.robot == "UAHexa":
-            # The torque-limited long arm needs an earlier approach and
-            # deeper contact under the bar to keep lifting as it rotates.
-            self.radius, self.drop = 0.16, 0.085
-            t1, self.contact_frame = 188.5, 290
-        start = self.origin - self.radius * self.normal + 0.045 * self.side - self.drop * self.up
+            # Leave room for the long arm to swing as the base brakes.
+            # Center the wrist under the bar to limit lateral slip.
+            self.radius = 0.10 + 0.25 * self.wall_pitch
+            self.drop, self.lateral = 0.15, 0.0
+            t1, self.contact_frame = 215, 325
+        start = self.origin - self.radius * self.normal + self.lateral * self.side - self.drop * self.up
         plan = self.trajectory
         plan.add(t1, start - 0.3 * self.normal, -1, self.wall_quat)
         plan.add(self.contact_frame, start, -1, self.wall_quat)
@@ -202,14 +213,19 @@ class PullLever(WallTask):
             tangent = s * self.normal + c * self.up
             # Tilt-driven vehicles need a larger setpoint offset for a given
             # contact force because their translation loop has lower gains.
-            reach, ramp = (0.35, 250) if self.underactuated else (0.12, 180)
-            pitch = theta
             if self.robot == "UAHexa":
-                reach, ramp = 0.36, 120
-                pitch *= 1.25
-            drive = min(1.0, elapsed / ramp)
-            action[:3] = self.origin + self.radius * radial + 0.045 * self.side + (reach * drive - self.drop) * tangent
-            action[3:7] = rotation(1, pitch + 2 * np.arcsin(self.wall_quat[2]))
+                # Transfer the load to the wrist over one second. With a
+                # 20 Nm shoulder limit, the moment arm matters. Compensate
+                # for wall tilt and follow the measured arc as the bar rises.
+                drive = min(1.0, elapsed / 120)
+                radius = self.radius - 0.015 * drive + 0.06 * theta
+                travel = (0.33 + 0.30 * self.wall_pitch) * drive - self.drop + 0.20 * theta
+            else:
+                reach, ramp = (0.35, 250) if self.underactuated else (0.12, 180)
+                radius = self.radius
+                travel = reach * min(1.0, elapsed / ramp) - self.drop
+            action[:3] = self.origin + radius * radial + self.lateral * self.side + travel * tangent
+            action[3:7] = rotation(1, theta + self.wall_pitch)
         return action
 
     def observe(self, model: mj.MjModel, data: mj.MjData) -> dict[str, np.ndarray]:

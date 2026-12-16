@@ -106,6 +106,8 @@ class PegInHole(WallTask):
 
 
 class WipeWindow(Task):
+    fixed_gripper = -0.6
+
     def build(self) -> None:
         self.origin = np.array([2.0, 0.0, 1.0])
         self.origin[:2] += self.rng.uniform(-0.2, 0.2, 2)
@@ -124,9 +126,19 @@ class WipeWindow(Task):
               <geom name="dot{i}" type="cylinder" pos="{vector(point - self.origin)}" zaxis="1 0 0"
                     size=".02 .00025" rgba=".8 .2 .2 1" contype="0" conaffinity="0"/>"""
         self.xml += "</body>"
-        self.tool_xml = """
-          <geom name="sponge" type="box" size=".06 .02 .04" mass=".05" rgba=".95 .75 .3 1"
-                contype="2" conaffinity="1" group="2"/>"""
+        # Link-local -Z on the quad and +Z on Omni both map to tool +X.
+        # In the authored Omni end_effector the whole attachment point,
+        # including the 44.5 mm tip offset, is scaled by 1.65 on this axis.
+        self.extension = 0.0
+        if self.robot == "UAQuad":
+            self.extension = 0.06
+        elif self.robot == "OmniHexa":
+            self.extension = (0.0445 + 0.15) * 1.65 - 0.0445
+        self.tool_xml = f"""
+          <body name="sponge_mount" pos="{self.extension} 0 0" gravcomp="1">
+            <geom name="sponge" type="box" size=".06 .02 .04" mass=".05" rgba=".95 .75 .3 1"
+                  contype="2" conaffinity="1" group="2"/>
+          </body>"""
 
     def reset(self, model: mj.MjModel, data: mj.MjData) -> None:
         super().reset(model, data)
@@ -140,13 +152,14 @@ class WipeWindow(Task):
             data.joint(f"arm_{side}finger_joint").qpos[:] = 0.02
         mj.mj_forward(model, data)
         plan = self.trajectory
-        plan.actions[0][-1] = -1
+        plan.actions[0][-1] = self.fixed_gripper
         frame = 100
-        plan.add(frame, np.array([0.0, 0.0, 0.7]), -1)
+        plan.add(frame, np.array([0.0, 0.0, 0.7]), self.fixed_gripper)
         for i, dot in enumerate(sorted(self.stains, key=lambda p: (p[2], p[1]))):
-            far = dot - [0.22, 0.0, 0.10]
-            close = dot + [-0.10, 0.01, 0.0]
-            contact = dot + [-0.055, 0.01, 0.0]
+            target = dot - [self.extension, 0.0, 0.0]
+            far = target - [0.22, 0.0, 0.10]
+            close = target + [-0.10, 0.01, 0.0]
+            contact = target + [-0.055, 0.01, 0.0]
             sweep = contact - [0.0, 0.04, 0.0]
             for dt, xyz in (
                 (300 if i == 0 else 50, far),
@@ -158,7 +171,7 @@ class WipeWindow(Task):
                 (60, far),
             ):
                 frame += dt
-                plan.add(frame, xyz, -1)
+                plan.add(frame, xyz, self.fixed_gripper)
 
     def observe(self, model: mj.MjModel, data: mj.MjData) -> dict[str, np.ndarray]:
         return {"stain_pos": self.stains.copy(), "stain_visible": self.visible.astype(float)}

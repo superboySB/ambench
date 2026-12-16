@@ -1,67 +1,22 @@
-# Third-Party Notices
+# Third-party notices
 
-AM-Bench is distributed under the Apache License 2.0 (see [`LICENSE`](LICENSE)).
-It redistributes and depends on the third-party components listed below, each of
-which remains under its own license.
+AM-Bench is distributed under the [Apache License 2.0](LICENSE). The three Scorpion URDFs in [assets](source/ambench/ambench_jax/assets/) are from AM-Bench research revision `ca6fdc2`. Their mesh filenames are descriptive references. The loader uses the kinematic and inertial data and builds procedural geometry.
 
-## Redistributed in this repository
+## External dependencies
 
-These components are vendored into the source tree and ship with AM-Bench.
+The main image installs the packages in [jax-requirements.txt](docker/jax-requirements.txt), including [JAX](https://github.com/jax-ml/jax), [Flax](https://github.com/google/flax), [Optax](https://github.com/google-deepmind/optax) and [MuJoCo](https://github.com/google-deepmind/mujoco). Their own licenses apply.
 
-### Universal Manipulation Interface / Diffusion Policy
+The optional OpenPI workflow uses the [AM-Bench fork](https://github.com/ambench/openpi) of [OpenPI](https://github.com/Physical-Intelligence/openpi), Apache-2.0, pinned at `ext/openpi`. The existing gitlinks to [acados](https://github.com/acados/acados) (BSD-2-Clause) and [Pyroki](https://github.com/ambench/pyroki) (MIT) remain for repository continuity. Neither is installed by the JAX and MuJoCo images.
 
-- **Path:** `source/ambench_learn/ambench_learn/policies/dp/universal_manipulation_interface/`
-- **License:** MIT — see the [`LICENSE`](source/ambench_learn/ambench_learn/policies/dp/universal_manipulation_interface/LICENSE) in that directory
-- **Copyright:** Copyright (c) 2023 Columbia Artificial Intelligence and Robotics Lab
-- **Upstream:** <https://github.com/real-stanford/universal_manipulation_interface>,
-  <https://github.com/real-stanford/diffusion_policy>
+## Crazyflow
 
-### imagecodecs-numcodecs
+The optional matching-driver launch code in `am` and `serve_archive.sh` is adapted from Crazyflow's `dani-jepa` branch at `e354595`, file `docker/run-matched-driver`.
 
-- **Path:** `source/ambench_learn/ambench_learn/policies/dp/universal_manipulation_interface/diffusion_policy/codecs/imagecodecs_numcodecs.py`
-- **License:** BSD-3-Clause (full text retained in the file header)
-- **Copyright:** Copyright (c) 2021-2022, Christoph Gohlke
+The MIT License (MIT)
+Copyright © 2025 Martin Schuck
 
-### Isaac Lab (derived files)
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the “Software”), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
 
-A small number of files began as Isaac Lab extension templates or example scripts
-and remain under Isaac Lab's BSD-3-Clause license. Each carries both the original
-Isaac Lab copyright and an AM-Bench copyright:
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
 
-- `.pre-commit-config.yaml`
-- `.vscode/tools/setup_vscode.py`
-- `scripts/environments/list_envs.py`
-- `scripts/environments/teleop_se3_agent.py`
-- `scripts/environments/zero_agent.py`
-- `source/ambench/setup.py`
-- `source/ambench_learn/setup.py`
-
-- **License:** BSD-3-Clause
-- **Copyright:** Copyright (c) 2022-2025, The Isaac Lab Project Developers
-- **Upstream:** <https://github.com/isaac-sim/IsaacLab>
-
-## Fetched as submodules or external dependencies
-
-These are not redistributed in this repository. They are fetched into `ext/` and
-remain under their own licenses.
-
-| Component | License | Upstream |
-| --- | --- | --- |
-| acados | BSD-2-Clause | <https://github.com/acados/acados> |
-| Pyroki | MIT | <https://github.com/chungmin99/pyroki> |
-| openpi | Apache-2.0 | <https://github.com/Physical-Intelligence/openpi> |
-
-Pyroki is fetched from `https://github.com/ambench/pyroki`, a fork of the
-upstream listed above. The fork adds two cost functions,
-`smoothness_cost_constant` and `smoothness_cost_se3_const`, which the
-whole-body IK controller uses. It remains MIT licensed.
-
-OpenPI is fetched from `https://github.com/ambench/openpi`, an AM-Bench-maintained
-fork of the upstream repository listed above. The fork adds AM-Bench policy
-adapters and training configurations and remains Apache-2.0 licensed.
-
-## Simulation assets
-
-USD, mesh, and texture assets under `source/ambench/ambench/assets/` are
-covered by AM-Bench's license except where a bundled asset carries its own terms.
-Assets sourced from third-party libraries retain their original licenses.
+THE SOFTWARE IS PROVIDED “AS IS”, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.

@@ -1,0 +1,198 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Flax policies conditioned on proprioception and optional wrist-camera RGB."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import flax.linen as nn
+import jax
+import jax.numpy as jnp
+import numpy as np
+
+Array = jax.Array
+
+
+@dataclass(frozen=True)
+class Config:
+    policy: str
+    dim: int
+    width: int = 64
+    horizon: int = 16
+    execute: int = 8
+    stride: int = 6
+    image_size: int = 64
+    diffusion_steps: int = 50
+    inference_steps: int = 16
+    kl_weight: float = 10.0
+
+    def __post_init__(self) -> None:
+        if self.policy not in ("act", "dp") or self.dim not in (8, 12):
+            raise ValueError("Expected act or dp with 8D EE or 12D BaseJoint trajectories")
+        if self.stride < 1 or not 0 < self.execute <= self.horizon or self.width < 16 or self.width % 8:
+            raise ValueError("Invalid stride, execution length, horizon or width (multiple of 8 required)")
+        if self.policy == "dp" and (self.horizon % 4 or not 0 < self.inference_steps <= self.diffusion_steps):
+            raise ValueError("DP requires horizon divisible by 4 and valid DDIM steps")
+        if self.image_size and self.image_size < 16:
+            raise ValueError("Set image size to 0 for state only, or at least 16 for RGB")
+
+    @property
+    def channels(self) -> int:
+        return self.dim + 2 if self.policy == "dp" else self.dim
+
+
+class Condition(nn.Module):
+    width: int
+
+    @nn.compact
+    def __call__(self, state: Array, rgb: Array) -> Array:
+        batch, history = state.shape[:2]
+        features = [state.reshape(batch, -1)]
+        if rgb.ndim == 5:
+            x = rgb.reshape(batch * history, *rgb.shape[2:]).astype(jnp.float32) / 127.5 - 1
+            for filters in (16, 32, self.width):
+                x = nn.silu(nn.Conv(filters, (3, 3), strides=(2, 2))(x))
+            # Keep spatial information when a target moves relative to the camera.
+            ygrid, xgrid = jnp.meshgrid(jnp.linspace(-1, 1, x.shape[1]), jnp.linspace(-1, 1, x.shape[2]), indexing="ij")
+            grid = jnp.stack((xgrid, ygrid), axis=-1).reshape(-1, 2)
+            logits = x.reshape(batch * history, -1, self.width)
+            coords = jnp.einsum("bnc,nd->bcd", nn.softmax(logits, axis=1), grid)
+            features.extend((coords.reshape(batch, -1), logits.mean(1).reshape(batch, -1)))
+        return nn.silu(nn.Dense(self.width * 2)(jnp.concatenate(features, axis=-1)))
+
+
+class AttentionBlock(nn.Module):
+    width: int
+
+    @nn.compact
+    def __call__(self, x: Array, memory: Array | None = None, mask: Array | None = None) -> Array:
+        x = x + nn.MultiHeadDotProductAttention(num_heads=4)(nn.LayerNorm()(x), mask=mask)
+        if memory is not None:
+            x = x + nn.MultiHeadDotProductAttention(num_heads=4)(nn.LayerNorm()(x), memory)
+        return x + nn.Dense(self.width)(nn.gelu(nn.Dense(self.width * 4)(nn.LayerNorm()(x))))
+
+
+class ACT(nn.Module):
+    """Conditional VAE with a transformer encoder and learned action queries."""
+
+    cfg: Config
+
+    @nn.compact
+    def __call__(
+        self, obs: Array, rgb: Array, action: Array | None = None, mask: Array | None = None
+    ) -> tuple[Array, Array]:
+        cfg = self.cfg
+        batch, width = len(obs), cfg.width
+        cond = Condition(width)(obs, rgb)
+        latent = jnp.zeros((batch, width // 2))
+        kl = jnp.zeros((batch,))
+        if action is not None:
+            tokens = jnp.concatenate((nn.Dense(width)(cond)[:, None], nn.Dense(width)(action)), axis=1)
+            tokens += self.param("position", nn.initializers.normal(0.02), (1, cfg.horizon + 1, width))
+            keep = jnp.concatenate((jnp.ones((batch, 1), dtype=bool), mask), axis=1)
+            encoded = AttentionBlock(width)(tokens, mask=keep[:, None, None, :])
+            mean, logvar = jnp.split(nn.Dense(width)(encoded[:, 0]), 2, axis=-1)
+            logvar = logvar.clip(-10, 10)
+            latent = mean + jnp.exp(logvar / 2) * jax.random.normal(self.make_rng("sample"), mean.shape)
+            kl = 0.5 * (mean**2 + jnp.exp(logvar) - 1 - logvar).sum(-1)
+        # Names stay fixed when the posterior encoder is absent at inference.
+        memory = jnp.stack((nn.Dense(width, name="context")(cond), nn.Dense(width, name="latent")(latent)), axis=1)
+        queries = self.param("queries", nn.initializers.normal(0.02), (1, cfg.horizon, width))
+        x = jnp.broadcast_to(queries, (batch, cfg.horizon, width))
+        for i in range(2):
+            x = AttentionBlock(width, name=f"decoder_{i}")(x, memory)
+        return nn.Dense(cfg.channels, name="actions")(nn.LayerNorm()(x)), kl
+
+
+class Residual(nn.Module):
+    """Temporal residual block with feature-wise linear modulation."""
+
+    width: int
+
+    @nn.compact
+    def __call__(self, x: Array, context: Array) -> Array:
+        shortcut = x if x.shape[-1] == self.width else nn.Dense(self.width)(x)
+        x = nn.GroupNorm(num_groups=8)(nn.Conv(self.width, (3,))(x))
+        scale, bias = jnp.split(nn.Dense(self.width * 2)(nn.silu(context)), 2, axis=-1)
+        x = nn.silu(x * (1 + scale[:, None]) + bias[:, None])
+        x = nn.GroupNorm(num_groups=8)(nn.Conv(self.width, (3,))(x))
+        return nn.silu(x) + shortcut
+
+
+class Diffusion(nn.Module):
+    """Conditional 1-D U-Net predicting epsilon at each action timestep."""
+
+    cfg: Config
+
+    def setup(self) -> None:
+        self.encoder = Condition(self.cfg.width)
+
+    def encode(self, obs: Array, rgb: Array) -> Array:
+        return self.encoder(obs, rgb)
+
+    @nn.compact
+    def denoise(self, context: Array, x: Array, time: Array) -> Array:
+        width = self.cfg.width
+        t = time[:, None] * jnp.exp(jnp.linspace(0, -jnp.log(10000.0), width // 2))
+        emb = nn.Dense(width)(jnp.concatenate((jnp.sin(t), jnp.cos(t)), axis=-1))
+        cond = jnp.concatenate((context, emb), axis=-1)
+        skips = []
+        for size in (width, width * 2):
+            x = Residual(size)(x, cond)
+            skips.append(x)
+            x = nn.Conv(size, (4,), strides=(2,))(x)
+        x = Residual(width * 4)(x, cond)
+        for skip in reversed(skips):
+            x = nn.ConvTranspose(skip.shape[-1], (4,), strides=(2,))(x)
+            x = Residual(skip.shape[-1])(jnp.concatenate((x, skip), axis=-1), cond)
+        return nn.Conv(self.cfg.channels, (1,))(x)
+
+    def __call__(self, obs: Array, rgb: Array, noisy: Array, time: Array) -> Array:
+        return self.denoise(self.encode(obs, rgb), noisy, time)
+
+
+def alpha_bar(steps: int) -> Array:
+    t = np.arange(steps + 1, dtype=np.float64) / steps
+    cosine = np.cos((t + 0.008) / 1.008 * np.pi / 2) ** 2
+    return jnp.asarray(np.cumprod(np.maximum(cosine[1:] / cosine[:-1], 1e-3)), dtype=jnp.float32)
+
+
+def loss(
+    params: dict, cfg: Config, obs: Array, rgb: Array, target: Array, mask: Array, key: Array, *, training: bool
+) -> Array:
+    """Return per-window losses. Validation ACT uses the zero-latent deployment path."""
+    weights = {"params": params}
+    if cfg.policy == "act":
+        if training:
+            pred, kl = ACT(cfg).apply(weights, obs, rgb, target, mask, rngs={"sample": key})
+        else:
+            pred, kl = ACT(cfg).apply(weights, obs, rgb)
+        error = jnp.abs(pred - target).mean(-1)
+        return (error * mask).sum(-1) / mask.sum(-1) + cfg.kl_weight * kl
+    t_key, noise_key = jax.random.split(key)
+    t = jax.random.randint(t_key, (len(obs),), 0, cfg.diffusion_steps)
+    alpha = alpha_bar(cfg.diffusion_steps)[t, None, None]
+    noise = jax.random.normal(noise_key, target.shape)
+    noisy = jnp.sqrt(alpha) * target + jnp.sqrt(1 - alpha) * noise
+    pred = Diffusion(cfg).apply(weights, obs, rgb, noisy, t)
+    return jnp.mean((pred - noise) ** 2, axis=(-2, -1))
+
+
+def predict(params: dict, cfg: Config, obs: Array, rgb: Array, key: Array) -> Array:
+    weights = {"params": params}
+    if cfg.policy == "act":
+        return ACT(cfg).apply(weights, obs, rgb)[0]
+    model = Diffusion(cfg)
+    context = model.apply(weights, obs, rgb, method=model.encode)
+    alphas = alpha_bar(cfg.diffusion_steps)
+    times = jnp.arange(cfg.inference_steps - 1, -1, -1) * (cfg.diffusion_steps // cfg.inference_steps)
+    previous = jnp.concatenate((alphas[times[1:]], jnp.ones((1,))))
+
+    def step(x: Array, inputs: tuple[Array, Array]) -> tuple[Array, None]:
+        t, prev = inputs
+        eps = model.apply(weights, context, x, jnp.full((len(x),), t), method=model.denoise)
+        clean = ((x - jnp.sqrt(1 - alphas[t]) * eps) / jnp.sqrt(alphas[t])).clip(-1, 1)
+        return jnp.sqrt(prev) * clean + jnp.sqrt(1 - prev) * eps, None
+
+    initial = jax.random.normal(key, (len(obs), cfg.horizon, cfg.channels))
+    return jax.lax.scan(step, initial, (times, previous))[0]

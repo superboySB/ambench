@@ -1,0 +1,203 @@
+"""Run the AM-Bench registry on native MuJoCo."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+from contextlib import ExitStack
+from pathlib import Path
+
+import imageio.v2 as imageio
+import numpy as np
+
+from . import PROFILES, PROMPTS
+from .env import Environment
+from .policy import Player, PressMotion, VisualServo
+from .recording import Recorder
+
+DEFAULT = "PressButton-Am-UAQuad-Abs-PID-Direct-v0"
+
+
+def make_player(args: argparse.Namespace) -> Player:
+    policy = None
+    if args.servo:
+        policy = VisualServo(args.servo)
+    elif args.motion:
+        policy = PressMotion(args.motion, args.policy_seed)
+    elif args.checkpoint:
+        from ambench_jax_learn import Policy
+
+        policy = Policy(args.checkpoint, args.policy_seed)
+    elif args.openpi:
+        from ambench_jax_learn import OpenPIPolicy
+
+        host, port = args.openpi.rsplit(":", 1)
+        policy = OpenPIPolicy(host, int(port), args.prompt or PROMPTS[PROFILES[args.task].task])
+    if args.detector:
+        from ambench_jax_learn.detector import load_mask
+
+        policy.mask = load_mask(args.detector)
+    return Player(policy, args.research_state, args.size, hold=args.hold)
+
+
+def evaluate(env: Environment, player: Player, args: argparse.Namespace, seed: int) -> dict:
+    obs, _ = env.reset(seed=seed)
+    player.reset(env, obs)
+    errors = []
+    recording = (
+        Recorder(env, args.out, 0 if args.no_rgb else args.size, args.base_rgb) if args.command == "record" else None
+    )
+    label = f"{env.profile.id}-{seed:08d}"
+    if args.tracking:
+        from .tracking.collect import Tracking
+
+        tracking = Tracking(env, args.out / label)
+    with ExitStack() as stack:
+        videos = {}
+        for name in args.video:
+            videos[name] = stack.enter_context(
+                imageio.get_writer(args.out / f"{label}-{name}.mp4", fps=30, codec="libx264", macro_block_size=1)
+            )
+        while True:
+            if env.steps % 4 == 0:
+                for name, writer in videos.items():
+                    writer.append_data(env.render(name, args.size))
+            action, residual = player.act(env, obs)
+            if recording:
+                recording.append(obs, action, residual)
+            obs, _, success, timeout, info = env.step(action, residual=residual)
+            if args.tracking:
+                tracking.collect()
+            measured = env.robot.base.xpos if env.profile.base_joint else env.robot.tool.xpos
+            errors.append(float(np.linalg.norm(env.executed_action[:3] - measured)))
+            if env.ended or (args.steps and env.steps >= args.steps):
+                break
+    if recording and success:
+        recording.save_success()
+    row = dict(
+        task_id=env.profile.id,
+        seed=seed,
+        steps=env.steps,
+        timeout=timeout,
+        **info,
+        tracking_rmse_m=float(np.sqrt(np.mean(np.square(errors)))),
+    )
+    if env.profile.task == "PressButton":
+        row["plunger_m"] = float(env.data.joint("PlungerSlideJoint").qpos[0])
+    if args.tracking:
+        tracking.finish(row)
+    return row
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", choices=("list", "eval", "record", "play", "matrix"))
+    parser.add_argument("--task", default=DEFAULT)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--episodes", type=int, default=1)
+    parser.add_argument("--steps", type=int, help="Cap simulation steps per episode")
+    parser.add_argument("--out", type=Path)
+    parser.add_argument("--video", nargs="+", choices=("ee", "base", "scene"), default=[])
+    cameras = parser.add_mutually_exclusive_group()
+    cameras.add_argument("--no-rgb", action="store_true")
+    cameras.add_argument("--base-rgb", action="store_true", help="Record synchronized base and wrist RGB")
+    parser.add_argument("--raw-axes", action="store_true", help="Interpret joystick as centered 6-axis input in play")
+    parser.add_argument("--size", type=int, default=384)
+    parser.add_argument("--substeps", type=int, default=2)
+    parser.add_argument("--policy-seed", type=int, default=42)
+    parser.add_argument("--detector", type=Path, help="Use a learned wrist foreground model with --motion or --servo")
+    parser.add_argument("--research-state", action="store_true", help="Original link-frame EE dataset")
+    parser.add_argument("--prompt", help="Override the task's default language instruction")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--hold", action="store_true", help="Hold the initial pose with open fingers")
+    modes.add_argument("--servo", type=Path)
+    modes.add_argument("--motion", type=Path)
+    modes.add_argument("--checkpoint", help="Local ACT/DP checkpoint or HTTP policy URL")
+    modes.add_argument("--openpi", help="OpenPI host:port")
+    for flag in ("saturation", "drag", "ground-effect", "wall-effect", "visual-randomization"):
+        parser.add_argument("--" + flag, action="store_true")
+    parser.add_argument("--action-noise", type=float, default=0.0)
+    parser.add_argument("--observation-noise", type=float, default=0.0)
+    parser.add_argument("--wind", type=float, nargs=3, default=(0.0, 0.0, 0.0), help="World-frame force in N")
+    parser.add_argument("--response-time", type=float, default=0.0, help="Rotor time constant, seconds")
+    parser.add_argument("--acceleration-limit", type=float, help="Maximum normalized rotor speed change per second")
+    parser.add_argument("--ik", choices=("analytic", "bounded"), default="analytic")
+    parser.add_argument("--tracking", action="store_true", help="Log per-step telemetry and plot tracking errors")
+    args = parser.parse_args()
+    if args.command == "list":
+        print("\n".join(sorted(PROFILES)))
+        return
+    if args.episodes < 1 or (args.steps is not None and args.steps < 1) or args.task not in PROFILES:
+        parser.error("Use a registered task and positive episode and step counts")
+    if (args.command == "record" or args.video or args.tracking) and not args.out:
+        parser.error("Recording requires --out")
+    if args.command == "play" and (args.tracking or args.video):
+        parser.error("Use eval for tracking and video. For interactive demos use play --out DIR.")
+    if args.command == "matrix" and any((args.checkpoint, args.servo, args.motion, args.openpi)):
+        parser.error("A single policy cannot serve all action layouts. Use eval --task with a compatible policy.")
+    if args.detector and not (args.motion or args.servo):
+        parser.error("--detector requires a visual servo or goal-conditioned motion policy")
+    if args.size < 1 or args.size > 1280 or (args.video and args.size % 2):
+        parser.error("Size must be in [1, 1280], and even when saving video")
+    if args.out:
+        args.out.mkdir(parents=True, exist_ok=True)
+    options = {
+        k: getattr(args, k)
+        for k in (
+            "substeps",
+            "drag",
+            "wall_effect",
+            "ground_effect",
+            "saturation",
+            "action_noise",
+            "observation_noise",
+            "wind",
+            "response_time",
+            "acceleration_limit",
+            "ik",
+            "visual_randomization",
+        )
+    }
+    player = make_player(args)
+    if args.command == "play":
+        from .gui import play
+
+        play(
+            args.task,
+            player,
+            args.seed,
+            options,
+            args.steps,
+            args.out,
+            0 if args.no_rgb else args.size,
+            args.raw_axes,
+            args.base_rgb,
+        )
+        return
+    profiles = PROFILES if args.command == "matrix" else [args.task]
+    results = []
+    for task_id in profiles:
+        with Environment(task_id, **options) as env:
+            for seed in range(args.seed, args.seed + args.episodes):
+                row = evaluate(env, player, args, seed)
+                print(json.dumps(row), flush=True)
+                results.append(row)
+    summary = dict(
+        trials=len(results),
+        successes=sum(row["success"] for row in results),
+        timeouts=sum(row["timeout"] for row in results),
+    )
+    print(json.dumps(summary))
+    if args.out:
+        checkpoint = args.servo or args.motion or args.checkpoint
+        if checkpoint and Path(checkpoint).is_file():
+            summary["sha256"] = hashlib.sha256(Path(checkpoint).read_bytes()).hexdigest()
+        if args.detector:
+            summary["detector_sha256"] = hashlib.sha256(args.detector.read_bytes()).hexdigest()
+        report = dict(config=vars(args), summary=summary, results=results)
+        (args.out / "results.json").write_text(json.dumps(report, default=str, indent=2) + "\n")
+
+
+if __name__ == "__main__":
+    main()

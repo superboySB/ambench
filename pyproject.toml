@@ -1,6 +1,10 @@
-[tool.isort]
-known_third_party = ["datasets"]
-# The packages live under source/, so isort cannot infer them from the repo
-# root. Declaring them keeps their imports in the trailing first-party block
-# instead of being merged in with isaaclab and the rest of the third party.
-known_first_party = ["ambench", "ambench_learn"]
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+extend-exclude = ["ext", "outputs", "source/ambench_learn/ambench_learn/policies/pi"]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I"]
+
+[tool.pytest.ini_options]
+testpaths = ["source/ambench/tests/jax", "source/ambench_learn/tests/jax"]

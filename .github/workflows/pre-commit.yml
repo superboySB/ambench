@@ -1,18 +1,16 @@
-name: pre-commit
-
+name: Docker tests
 on:
   pull_request:
   push:
-    branches: [main, release/public]
+    branches: [jax]
 
 jobs:
-  pre-commit:
+  cpu:
     runs-on: ubuntu-latest
-
     steps:
       - uses: actions/checkout@v4
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-      - uses: pre-commit/action@v3.0.1
+      - run: ./am build
+      - run: ./am python -m ruff check --no-cache source
+      - run: ./am python -m ruff format --no-cache --check source
+      - run: ./am test -q
+      - run: ./am matrix --steps 8

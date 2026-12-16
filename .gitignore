@@ -1,81 +1,40 @@
-# C++
-**/cmake-build*/
-**/build*/
-**/*.so
-**/*.log*
-
-# Omniverse
-**/*.dmp
-**/.thumbs
-
-# Python
-.DS_Store
-**/*.egg-info/
-**/__pycache__/
-**/.pytest_cache/
-**/*.pyc
-**/*.pb
-
-# Virtual environments
-**/.venv/
-**/venv/
-
-# Build outputs from `python -m build`
-dist/
-
-# IDE
-**/.idea/
-**/.vscode/
-# Don't ignore the top-level .vscode directory as it is
-# used to configure VS Code settings
-!.vscode
-
-# Outputs
-**/output/*
-**/outputs/*
-**/videos/*
-**/wandb/*
-**/.neptune/*
-*.tmp
-
-# Doc Outputs
-**/docs/_build/*
-**/generated/*
-site/
-
-# Isaac Sim
-_isaac_sim*
-_repo
-_build
-.lastformat
-
-# RL-Games
-**/runs/*
-**/logs/*
-**/recordings/*
-
-# Pre-trained checkpoints
-/.pretrained_checkpoints/
-
-# Recorded datasets
-/datasets/
-
-# Model training
+# Runtime data, training artifacts and visualization
+outputs/
+output/
+logs/
+runs/
+wandb/
+datasets/
+checkpoints/
+recordings/
+videos/
+*.mp4
+*.npz
+*.npy
+*.zarr/
+*.zarr.zip
+*.parquet
+*.pt
+*.pth
+*.onnx
 *.ckpt
 *.pkl
-checkpoints/
+*.safetensors
+*.log
+*.tmp
+MUJOCO_LOG.TXT
 
-# Ignore ipynb test files
-*.ipynb
-
-# Ignore mpc build files
-c_generated_code/
-acados_ocp.json
-*_mpc_ocp.json
-
-# Latex artifacts
-**/*.aux
-**/*.fdb_latexmk
-**/*.fls
-**/*.synctex.gz
-**/*.out
+# Tooling
+__pycache__/
+*.py[cod]
+*.egg-info/
+*.so
+.pytest_cache/
+.ruff_cache/
+.vscode/
+.idea/
+.venv/
+venv/
+dist/
+build/
+.DS_Store

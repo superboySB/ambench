@@ -1,0 +1,206 @@
+# SPDX-License-Identifier: Apache-2.0
+
+import io
+import json
+import sys
+import threading
+from http.server import HTTPServer
+from pathlib import Path
+
+import msgpack
+import numpy as np
+import pytest
+from ambench_jax_learn import OpenPIPolicy, Policy
+from ambench_jax_learn.data import CAMERA, Windows, absolute, episodes, interpolate, relative
+from ambench_jax_learn.protocol import make_handler
+from ambench_jax_learn.serve import Backend
+from ambench_jax_learn.train import main, normalize
+from PIL import Image
+from scipy.spatial.transform import Rotation
+from websockets.sync.server import ServerConnection, serve
+
+
+def make_episode(n: int, dim: int, x: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    state = np.zeros((n, dim), np.float32)
+    state[:, 0] = x + np.arange(n) * 0.01
+    state[:, 3] = 1
+    state[:, -1] = 0.03
+    action = state.copy()
+    action[:, 0] += 0.01
+    action[:, -1] = -1
+    rgb = np.zeros((n, 20, 20, 3), np.uint8)
+    rgb[:, 5:8, 3:10, 0] = 255
+    return state, action, rgb
+
+
+@pytest.mark.parametrize("dim", [8, 12])
+@pytest.mark.parametrize("six_d", [True, False])
+def test_relative_roundtrip(dim: int, six_d: bool) -> None:
+    rng = np.random.default_rng(42)
+    state = rng.normal(size=(3, dim))
+    state[:, 3:7] = Rotation.random(3, rng=rng).as_quat(scalar_first=True)
+    actions = rng.uniform(-1, 1, size=(3, 5, dim))
+    actions[..., 3:7] = Rotation.random(15, rng=rng).as_quat(scalar_first=True).reshape(3, 5, 4)
+    local = relative(state, actions, six_d=six_d)
+    for s, local_chunk, reference in zip(state, local, actions, strict=True):
+        decoded = absolute(s, local_chunk, six_d=six_d)
+        np.testing.assert_allclose(decoded[:, :3], reference[:, :3], atol=1e-6)
+        np.testing.assert_allclose(decoded[:, 7:], reference[:, 7:], atol=1e-6)
+        np.testing.assert_allclose(np.abs((decoded[:, 3:7] * reference[:, 3:7]).sum(-1)), 1, atol=1e-6)
+
+
+def test_interpolation_hemisphere_and_rate() -> None:
+    _, action, _ = make_episode(16, 8, 0)
+    action[::2, 3] *= -1
+    expanded = interpolate(action, 6)
+    assert expanded.shape == (96, 8)
+    np.testing.assert_allclose(expanded[:, 0], np.linspace(0.01, 0.16, 96), atol=1e-6)
+    np.testing.assert_allclose(expanded[:, 3], -1)
+    np.testing.assert_allclose(interpolate(action[1:], 6, action[0])[5::6, 0], action[1:, 0])
+
+
+def test_openpi_wire_format_and_execution() -> None:
+    requests = []
+    state, action, rgb = make_episode(50, 8, 0)
+
+    def respond(client: ServerConnection) -> None:
+        client.send(msgpack.packb({"variant": "pi05"}))
+        requests.append(msgpack.unpackb(client.recv(timeout=5)))
+        array = {b"__ndarray__": True, b"data": action.tobytes(), b"dtype": "<f4", b"shape": [50, 8]}
+        client.send(msgpack.packb({"actions": array}))
+
+    with serve(respond, "127.0.0.1", 0) as server:
+        worker = threading.Thread(target=server.serve_forever)
+        worker.start()
+        try:
+            model = OpenPIPolicy("127.0.0.1", server.socket.getsockname()[1], "press the button")
+            outputs = np.stack([model.act(state[i], rgb[i] if model.needs_rgb else None) for i in range(48)])
+            np.testing.assert_allclose(outputs[5::6], action[:8])
+            assert model.needs_rgb and model.metadata["variant"] == "pi05"
+            assert len(requests) == 1 and requests[0]["prompt"] == "press the button"
+            assert requests[0]["am_bench/ee_image"][b"data"] == rgb[0].tobytes()
+            assert requests[0]["am_bench/ee_quat"][b"data"] == state[0, 3:7].tobytes()
+            model.close()
+        finally:
+            server.shutdown()
+            worker.join()
+
+
+def test_windows_and_split(tmp_path: Path) -> None:
+    for episode in (10, 2):
+        state, action, rgb = make_episode(12, 8, episode)
+        np.savez(tmp_path / f"episode_{episode}.npz", state=state, action=action, rgb=rgb)
+    dp = Windows.read(tmp_path, "dp", 16, 2, 4)
+    np.testing.assert_equal(dp.episode_ends, [6, 12])
+    np.testing.assert_equal(dp.frames[6], [12, 12])
+    np.testing.assert_equal(dp.frames[10], [14, 16])
+    np.testing.assert_allclose(dp.target[0, :, 0], [0.01, 0.03, 0.05, 0.07], atol=1e-6)
+    assert normalize(dp, 6, "dp")["obs_mean"][0] < 3
+    act = Windows.read(tmp_path, "act", 0, 2, 4)
+    np.testing.assert_equal(act.mask[5], [True, False, False, False])
+    np.testing.assert_allclose(act.target[6, 0, 0], 0.01, atol=1e-6)
+
+
+def test_lerobot_parquet(tmp_path: Path) -> None:
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    root = tmp_path / "lerobot"
+    (root / "meta").mkdir(parents=True)
+    (root / "data/chunk-000").mkdir(parents=True)
+    info = {
+        "features": {"action": {"shape": [8]}, CAMERA: {"dtype": "image"}},
+        "total_episodes": 2,
+        "total_frames": 8,
+        "fps": 120,
+    }
+    (root / "meta/info.json").write_text(json.dumps(info))
+    rows = []
+    for episode in range(2):
+        state, action, rgb = make_episode(4, 8, episode)
+        for i in range(4):
+            image = io.BytesIO()
+            Image.fromarray(rgb[i]).save(image, "PNG")
+            rows.append(
+                {
+                    "episode_index": episode,
+                    "frame_index": i,
+                    "observation.state": state[i],
+                    "action": action[i],
+                    CAMERA: {"bytes": image.getvalue(), "path": None},
+                }
+            )
+    pq.write_table(pa.Table.from_pylist(rows), root / "data/chunk-000/file-000.parquet")
+    samples = list(episodes(tmp_path, 20))
+    assert len(samples) == 2
+    np.testing.assert_array_equal(samples[1][0], state)
+    np.testing.assert_array_equal(samples[1][2], rgb)
+
+
+@pytest.mark.parametrize(("family", "dim", "size"), [("dp", 8, 16), ("act", 12, 0)])
+def test_train_reload_and_replan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, family: str, dim: int, size: int
+) -> None:
+    for index in range(2):
+        state, action, rgb = make_episode(12, dim, index)
+        np.savez(tmp_path / f"{index}.npz", state=state, action=action, rgb=rgb)
+    out = tmp_path / "result"
+    cli = [
+        "train",
+        "--policy",
+        family,
+        "--dataset",
+        str(tmp_path),
+        "--out",
+        str(out),
+        "--batch-size",
+        "2",
+        "--width",
+        "16",
+        "--image-size",
+        str(size),
+        "--steps",
+        "2",
+        "--save-every",
+        "1",
+        "--stride",
+        "2",
+        "--horizon",
+        "4",
+        "--execute",
+        "2",
+        "--inference-steps",
+        "3",
+    ]
+    monkeypatch.setattr(sys, "argv", cli)
+    main()
+    model = Policy(out / "latest.npz")
+    assert model.step == 2
+    assert model.needs_rgb == bool(size)
+
+    def run() -> np.ndarray:
+        return np.stack([model.act(s, frame if model.needs_rgb else None) for s, frame in zip(state, rgb, strict=True)])
+
+    result = run()
+    assert result.shape == (12, dim) and np.isfinite(result).all()
+    np.testing.assert_allclose(np.linalg.norm(result[:, 3:7], axis=1), 1, atol=1e-6)
+    model.reset()
+    np.testing.assert_allclose(run(), result)
+    summary = json.loads((out / "metrics.jsonl").read_text().splitlines()[-1])
+    assert summary["validation_loss"] >= 0
+    (out / "latest.npz").unlink()
+    (out / "latest.npz").symlink_to("step-0000001.npz")
+    monkeypatch.setattr(sys, "argv", cli + ["--resume"])
+    main()
+    model = Policy(out / "latest.npz")
+    np.testing.assert_allclose(run(), result, atol=1e-6)
+    backend = Backend(out / "latest.npz")
+    with HTTPServer(("127.0.0.1", 0), make_handler(backend)) as server:
+        worker = threading.Thread(target=server.serve_forever)
+        worker.start()
+        try:
+            model = Policy(f"http://127.0.0.1:{server.server_port}")
+            np.testing.assert_allclose(run(), result, atol=1e-6)
+        finally:
+            server.shutdown()
+            worker.join()

@@ -2,9 +2,4 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""
-Python module serving as a project/extension template.
-"""
-
-from .policies import *
-from .utils import *
+"""Stable import path for the provenance-checked OpenPI training and serving modules."""

@@ -1,0 +1,163 @@
+"""Adapters between camera observations, checkpoint policies and the robot."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import jax
+import numpy as np
+from scipy.spatial.transform import Rotation
+
+from .env import HZ, Environment
+from .servo import control
+
+
+class WristTracker:
+    """Track the red cap using wrist RGB centroids and a calibrated pinhole camera.
+
+    Regress bearing and apparent radius over the camera motion. With insufficient
+    parallax, a weak depth prior places the cap near the center of the workspace.
+    Discard partial detections as the gripper occludes the cap at contact.
+    """
+
+    size = 192
+    mask = None
+
+    def reset(self, env: Environment, obs: dict) -> None:
+        if env.profile.task != "PressButton" or env.profile.robot != "UAQuad":
+            raise ValueError("Visual servo checkpoint requires UAQuad PressButton")
+        # Extract constant tool-to-camera extrinsics at reset, independent of the task.
+        tool = env.data.body("tool")
+        inv = tool.xmat.reshape(3, 3).T
+        camera = env.data.cam("ee")
+        self.mount = inv @ (camera.xpos - tool.xpos)
+        self.rotation = inv @ camera.xmat.reshape(3, 3)
+        self.focal = self.size / (2 * np.tan(np.deg2rad(env.model.cam("ee").fovy[0]) / 2))
+        self.command = obs["ee_pos"].astype(float)
+        self.start_tick = env.steps
+        self.velocity = np.zeros(3)
+        self.goal = None
+        self.beams = []
+
+    def update(self, rgb: np.ndarray, obs: dict) -> None:
+        if self.mask is None:
+            red, green, blue = rgb.astype(float).transpose(2, 0, 1)
+            foreground = (red > 85) & (red > 3 * green) & (red > 3 * blue)
+        else:
+            foreground = np.asarray(self.mask(rgb))
+        rows, cols = np.nonzero(foreground)
+        if len(rows) < 8 or min(rows.min(), cols.min(), self.size - 1 - cols.max(), self.size - 1 - rows.max()) < 2:
+            return
+        radius = np.sqrt(len(rows) / np.pi)
+        if radius > self.size * 0.145:
+            return
+        orientation = Rotation.from_quat(obs["ee_quat"], scalar_first=True).as_matrix()
+        origin = obs["ee_pos"] + orientation @ self.mount
+        beam = (
+            orientation
+            @ self.rotation
+            @ np.array([cols.mean() + 0.5 - self.size / 2, self.size / 2 - rows.mean() - 0.5, -self.focal])
+        )
+        slope = beam[1:] / beam[0]
+        # For a small disk, inverse apparent radius is proportional to depth.
+        scale = beam[0] / radius
+        self.beams.append([*origin, *slope, scale])
+        rays = np.array(self.beams)
+        x = rays[:, 0]
+        if np.ptp(x) > 0.35 and np.ptp(rays[:, 5]) > 0.25:
+            design = np.column_stack((np.ones(len(rays)), -rays[:, 5]))
+            depth = float(np.linalg.lstsq(design, x, rcond=None)[0][0])
+        else:
+            depth = 1.935
+        depth = np.clip(depth, 1.65, 2.23)
+        lateral = rays[:, 1:3] + (depth - x[:, None]) * rays[:, 3:5]
+        self.goal = np.r_[depth, np.median(lateral[-5:], axis=0)]
+
+    def locate(self, env: Environment, obs: dict) -> np.ndarray:
+        self.update(env.render("ee", self.size), obs)
+        if self.goal is None:
+            raise RuntimeError("No red cap in the initial wrist image")
+        return self.goal
+
+
+class VisualServo(WristTracker):
+    def __init__(self, path: Path) -> None:
+        with np.load(path, allow_pickle=False) as snapshot:
+            self.params = {f"{prefix}{i}": snapshot[f"{prefix}{i}"] for prefix in "wb" for i in range(3)}
+            self.step = int(snapshot["step"])
+        self.control = jax.jit(control)
+
+    def act(self, env: Environment, obs: dict) -> tuple[np.ndarray, np.ndarray]:
+        if (env.steps - self.start_tick) % 12 == 0:
+            self.locate(env, obs)
+            v, correction = self.control(
+                self.params, self.goal - self.command, obs["ee_pos"] - self.command, self.velocity
+            )
+            self.velocity = np.asarray(v)
+            self.residual = np.asarray(correction)
+        self.command += self.velocity / HZ
+        return np.r_[self.command, 1.0, 0.0, 0.0, 0.0, -1.0], self.residual
+
+
+class PressMotion(WristTracker):
+    """Adapt a sampled motion to a continuously re-estimated image target."""
+
+    def __init__(self, path: Path, seed: int) -> None:
+        from ambench_jax_learn.trajectory import MotionPolicy
+
+        self.model = MotionPolicy(path, seed)
+
+    def reset(self, env: Environment, obs: dict) -> None:
+        super().reset(env, obs)
+        self.start = self.command.copy()
+        self.destination = self.locate(env, obs).copy()
+        self.motion = self.model.sample(self.destination - self.start)
+        self.times = np.linspace(0, self.model.duration, len(self.motion))
+
+    def act(self, env: Environment, obs: dict) -> tuple[np.ndarray, None]:
+        tick = env.steps - self.start_tick
+        if tick and tick % 12 == 0:
+            self.locate(env, obs)
+        self.destination += 0.035 * (self.goal - self.destination)
+        progress, y, z, grip = [np.interp(tick, self.times, col) for col in self.motion.T]
+        target = self.start + progress * (self.destination - self.start) + [0.0, y, z]
+        self.command += 0.12 * (target - self.command)
+        return np.r_[self.command, 1.0, 0.0, 0.0, 0.0, grip], None
+
+
+class Player:
+    """One episode-local command stream, with explicit dataset frame conversion."""
+
+    def __init__(self, policy=None, research: bool = False, size: int = 384, *, hold: bool = False) -> None:
+        self.policy = policy
+        self.hold = hold
+        self.research = research
+        self.size = size
+
+    def reset(self, env: Environment, obs: dict) -> None:
+        if self.hold:
+            self.standby = env.state(obs)
+            self.standby[-1] = 1.0
+        if isinstance(self.policy, WristTracker):
+            self.policy.reset(env, obs)
+        elif self.policy is not None:
+            self.policy.reset()
+
+    def act(self, env: Environment, obs: dict) -> tuple[np.ndarray, np.ndarray | None]:
+        if self.hold:
+            return self.standby.copy(), None
+        if self.policy is None:
+            return env.expert(), None
+        if isinstance(self.policy, WristTracker):
+            return self.policy.act(env, obs)
+        rgb = env.render("ee", self.size) if self.policy.needs_rgb else None
+        link_pose = self.research and not env.profile.base_joint
+        state = (
+            np.concatenate([obs["link_pos"], obs["link_quat"], obs["link_gripper_width"]])
+            if link_pose
+            else env.state(obs)
+        )
+        command = self.policy.act(state, rgb)
+        if link_pose:
+            command = env.robot.link_action_to_tool(command)
+        return command, None

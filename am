@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# Run from a checkout. Only outputs/ is writable inside the container.
+set -euo pipefail
+cd "$(dirname "$0")"
+device=cpu
+image=
+gpu=
+driver=toolkit
+dataset=
+gamepad=
+options=()
+while (( $# )); do
+    case "$1" in
+        --gpu) gpu=$2; device=cuda; shift 2 ;;
+        --matched) driver=matched; shift ;;
+        --image) image=$2; shift 2 ;;
+        --dataset-mount) dataset=$(realpath -e "$2"); shift 2 ;;
+        --host-network) options+=(--network host); shift ;;
+        --gamepad) gamepad=$(realpath -e "$2"); shift 2 ;;
+        *) break ;;
+    esac
+done
+if [[ -z $image ]]; then image="ambench:jax-$device"; fi
+mkdir -p outputs/{tmp,cache,home,packages}
+export TMPDIR="$PWD/outputs/tmp"
+if [[ ${1-} == build ]]; then
+    exec docker build --network host --build-arg "DEVICE=$device" -t "$image" -f docker/jax.Dockerfile docker
+fi
+if [[ -n $dataset ]]; then options+=(-v "$dataset:/dataset:ro"); fi
+options+=(--rm --init -i --user "$(id -u):$(id -g)" --shm-size 2g
+    -w /work -v "$PWD:/work:ro" -v "$PWD/outputs:/work/outputs"
+    -e HOME=/work/outputs/home -e TMPDIR=/work/outputs/tmp
+    -e PYTHONPATH=/work/source/ambench:/work/source/ambench_learn:/work/outputs/packages
+    -e JAX_COMPILATION_CACHE_DIR=/work/outputs/cache -e XLA_PYTHON_CLIENT_PREALLOCATE=false
+    -e PYTHONDONTWRITEBYTECODE=1 -e PYTHONUNBUFFERED=1 -e "JAX_PLATFORMS=$device")
+if [[ $device == cuda ]]; then
+    [[ $gpu =~ ^[0-9]+$ ]] || { echo 'Specify one GPU index' >&2; exit 2; }
+    if [[ $driver == matched ]]; then
+        # Work around a host whose loaded kernel and default user libraries differ.
+        version=$(cat /sys/module/nvidia/version)
+        libdir=/usr/lib/x86_64-linux-gnu
+        for lib in cuda:1 nvidia-ml:1 nvidia-nvvm:4 nvidia-ptxjitcompiler:1 "nvidia-gpucomp:$version"; do
+            src="$libdir/lib${lib%:*}.so.$version"
+            [[ -f $src ]] || { echo "Missing $src" >&2; exit 1; }
+            options+=(-v "$src:/opt/driver/lib${lib%:*}.so.${lib#*:}:ro")
+        done
+        uuid=$(LD_PRELOAD="$libdir/libnvidia-ml.so.$version" nvidia-smi -i "$gpu" --query-gpu=uuid --format=csv,noheader)
+        [[ $uuid == GPU-* ]]
+        info=$(grep -Fl "$uuid" /proc/driver/nvidia/gpus/*/information)
+        minor=$(awk '/^Device Minor:/ {print $3}' "$info")
+        [[ $minor =~ ^[0-9]+$ ]]
+        options+=(--runtime=runc -e NVIDIA_VISIBLE_DEVICES=void --device=/dev/nvidiactl
+            --device=/dev/nvidia-uvm --device=/dev/nvidia-uvm-tools --device="/dev/nvidia$minor"
+            -e LD_LIBRARY_PATH=/opt/driver:/usr/local/cuda/lib64)
+    else
+        options+=(--gpus "device=$gpu")
+    fi
+fi
+case "${1-}" in
+    play)
+        : "${DISPLAY:?X11 display required}"
+        if [[ -n $gamepad ]]; then
+            [[ $gamepad =~ ^/dev/input/event[0-9]+$ && -c $gamepad && -r $gamepad ]] || {
+                echo "Choose a readable gamepad event device" >&2; exit 2;
+            }
+            options+=(--device="$gamepad:$gamepad:r" --group-add "$(stat -c %g "$gamepad")")
+        fi
+        if [[ $device == cpu ]]; then options+=(-e LIBGL_ALWAYS_SOFTWARE=1); fi
+        options+=(-e DISPLAY --hostname "$(hostname)" -e MUJOCO_GL=glfw -v /tmp/.X11-unix:/tmp/.X11-unix:ro)
+        auth=${XAUTHORITY:-$HOME/.Xauthority}
+        if [[ -f $auth ]]; then options+=(-v "$auth:/run/am.auth:ro" -e XAUTHORITY=/run/am.auth); fi ;;
+    *) options+=(-e MUJOCO_GL=osmesa) ;;
+esac
+case "${1-}" in
+    python|bash|sh|xvfb-run) ;;
+    test) shift; set -- python -m pytest -p no:cacheprovider "$@" ;;
+    train) shift; set -- python -m ambench_jax_learn.train "$@" ;;
+    servo-train) shift; set -- python -m ambench_jax.servo "$@" ;;
+    *) set -- python -m ambench_jax "$@" ;;
+esac
+program=$1
+shift
+exec docker run "${options[@]}" --entrypoint "$program" "$image" "$@"

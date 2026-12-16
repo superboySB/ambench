@@ -1,8 +1,7 @@
 # Coding Style
 
-This document defines the enforced coding style for `ambench` release cleanup work.
+This document defines the enforced coding style for AM-Bench.
 
-It is based on the Isaac Lab contribution guide's coding-style section and adapted to this repository's current toolchain and structure.
 
 ## Baseline
 
@@ -60,40 +59,20 @@ If a circular import is hard to avoid:
 
 ## Repository-Specific Rules
 
-- Prefer Isaac Lab APIs and project patterns over direct Isaac Sim APIs unless lower-level behavior is required.
+- Use native MuJoCo APIs for evaluation and JAX for trainable policies. Keep simulator and learning dependencies in Docker.
 - Match nearby implementations before introducing new patterns.
 - Keep controller math reusable and separate from task reward/reset logic.
 - Keep data collection, replay, and script-only workflows out of environment classes.
 - Do not hard-code machine-specific absolute paths.
 - Do not leave development-only debug code, commented-out blocks, or AI-generated filler text in release-facing files.
 
-## Tooling Enforcement
+## Tooling enforcement
 
-This repo currently enforces style primarily through:
-
-- `pre-commit`
-- `black`
-- `flake8`
-- `isort`
-- `pyupgrade`
-- `codespell`
-
-Run:
+Use the pinned Ruff version in the Docker image. These are the checks in CI and the local pre-commit hooks.
 
 ```bash
-pre-commit run --all-files
+./am python -m ruff check --no-cache source
+./am python -m ruff format --check --no-cache source
 ```
 
-For scoped work, prefer running hooks on only the touched files first.
-
-## Practical Standard For Release Cleanup
-
-For release cleanup, code should be:
-
-- behavior-preserving unless the change is explicitly a bug fix
-- consistent with nearby modules
-- typed where practical
-- free of obvious dead code and stray debug artifacts
-- formatted and lint-clean under the repo's current hooks
-
-If the upstream Isaac Lab guidance and the current repo tooling differ, follow the stricter rule that improves readability and keeps the repo passing its configured checks.
+Test touched modules first. Preserve behavior during cleanup, document deliberate behavior changes and remove debug artifacts before committing.

@@ -6,6 +6,7 @@ device=cpu
 image=
 gpu=
 driver=toolkit
+deterministic=false
 dataset=
 gamepad=
 options=()
@@ -15,8 +16,7 @@ while (( $# )); do
         --deterministic)
             # Disable per-host GPU algorithm benchmarking and select only
             # deterministic implementations in the pinned JAX image.
-            options+=(-e PYTHONHASHSEED=0 -e CUBLAS_WORKSPACE_CONFIG=:4096:8
-                -e "XLA_FLAGS=--xla_gpu_deterministic_ops=true --xla_gpu_exclude_nondeterministic_ops=true --xla_gpu_autotune_level=0")
+            deterministic=true
             shift ;;
         --matched) driver=matched; shift ;;
         --image) image=$2; shift 2 ;;
@@ -27,6 +27,15 @@ while (( $# )); do
     esac
 done
 if [[ -z $image ]]; then image="ambench:jax-$device"; fi
+if [[ $deterministic == true ]]; then
+    flags="--xla_gpu_deterministic_ops=true --xla_gpu_exclude_nondeterministic_ops=true --xla_gpu_autotune_level=0"
+    # The pinned XLA cannot tile the width-48 attention projection with
+    # Triton auto-tuning disabled. Preserve other policies' existing flags.
+    if [[ ${1-} == jepa-train || ${3-} == ambench_jax_learn.jepa_train ]]; then
+        flags+=" --xla_gpu_enable_triton_gemm=false"
+    fi
+    options+=(-e PYTHONHASHSEED=0 -e CUBLAS_WORKSPACE_CONFIG=:4096:8 -e "XLA_FLAGS=$flags")
+fi
 mkdir -p outputs/{tmp,cache,home,packages}
 export TMPDIR="$PWD/outputs/tmp"
 if [[ ${1-} == build ]]; then
@@ -81,6 +90,7 @@ case "${1-}" in
     python|bash|sh|xvfb-run) ;;
     test) shift; set -- python -m pytest -p no:cacheprovider "$@" ;;
     train) shift; set -- python -m ambench_jax_learn.train "$@" ;;
+    jepa-train) shift; set -- python -m ambench_jax_learn.jepa_train "$@" ;;
     servo-train) shift; set -- python -m ambench_jax.servo "$@" ;;
     *) set -- python -m ambench_jax "$@" ;;
 esac

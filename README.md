@@ -4,8 +4,11 @@
 
 **验证范围**　12 个任务族、5 种本体、106 个注册 ID。默认脚本专家在种子 42–44 合计成功 **318/318**。学习策略单独计分。
 
+**直接运行训练好的按钮策略**　完成第 1 节后，已有权重可用 `./am play --pretrained`。此入口使用 JEPA-ACT 规划航点，沿用原像素分类器和 BPTT 低层伺服。新工作区请先按下方说明取回权重。训练、消融及选模过程见 [JEPA 上层策略](JEPA.md)。
+
 | UAQuad 任务和策略 | 成功次数 | 条件 |
 | --- | ---: | --- |
+| 按钮 · **JEPA-ACT 发布版** | **60/60** | 独立种子 254001–254030，默认与扰动各 30 次。平均跟踪误差 15.49 mm，旧 ACT 和 DP 同批也为 60/60，误差分别为 19.30 和 20.29 mm。 |
 | 按钮 · JAX 图像 DP，新示范 | **30/30、28/30** | 两次独立的默认 GPU 长训，终评种子 33001–33030。首轮达到历史成功次数，另测 133001–133030 为 28/30。 |
 | 按钮 · 同一训练配置加 `--deterministic` | **30/30、30/30** | 两次 40 轮长训的 8 份检查点逐字节相同。第 14,660 步在 33001–33030 终评，另测 183001–183030 为 27/30。 |
 | 按钮 · JAX 图像 DP，原始示范 | 28/30 | 原始网格、近似历史配色，另测 143001–143030 为 29/30。 |
@@ -15,7 +18,7 @@
 
 同一批种子的成功次数不能代表所有场景或所有策略。历史示范重训、独立新种子和失败记录见[实验记录与限制](RESULTS.md)。
 
-首次使用先完成第 1 节。要复现通用图像 DP，直接执行第 3 节的 100 条示范、短训、长训、选模、终评和 GUI 命令。要分别训练高低层网络并联合推理，按第 2 节执行。
+首次使用先完成第 1 节。第 2 节介绍高低层联合推理与原 ACT、DP 对照。第 3 节提供通用图像 DP 的采集、短训、长训、选模、终评和 GUI 命令。
 
 ## 1. 配置和首次运行
 
@@ -42,6 +45,31 @@ nvidia-smi
 `./am` 选择 `ambench:jax-cpu` 或 `ambench:jax-cuda`。构建文件在 [docker/](docker/)，基础镜像固定到摘要，Python 3.12，JAX 0.8.1，MuJoCo 3.3.7。默认 CPU 评测走 OSMesa。使用 `--gpu N` 只开放卡 N，容器内对应 `CudaDevice(id=0)`。代码挂在 `/work`，默认只读。外部数据用 `./am --dataset-mount <目录> ...` 只读挂到 `/dataset`。
 
 运行输出、临时目录、HOME 和编译缓存放在仓库 `outputs/` 中，均不入 Git。启动器将 `TMPDIR` 指向 `outputs/tmp`，容器内为 `/work/outputs/tmp`。GUI 只读挂载宿主的 `/tmp/.X11-unix` 显示套接字。镜像和构建缓存由 Docker 管理，运行前请确认上面查到的 Docker 存储路径有足够空间。
+
+### 取回和使用预训练权重
+
+权重单独存放在服务器数据盘。已有 `outputs/pretrained/press-jepa-v2` 可跳过同步。新工作区需要对该服务器有读取权限。无服务器访问权限也可按第 2 节和 [JEPA 训练说明](JEPA.md) 从头训练，并通过 `--motion`、`--detector`、`--low-level` 指定自己的权重。
+
+```bash
+bundle=outputs/pretrained/press-jepa-v2
+mkdir -p "$bundle"
+rsync -a "tencent-231:/diff/dzp_is_sb/ambench-jax/$bundle/" "$bundle/"
+manifest="$PWD/source/ambench/ambench_jax/press-jepa-v2.sha256"
+(cd "$bundle" && sha256sum -c "$manifest")
+./am eval --pretrained --seed 254001 --episodes 3 --out outputs/jepa-demo
+./am play --pretrained --seed 254001
+```
+
+启动时核对 [SHA-256 清单](source/ambench/ambench_jax/press-jepa-v2.sha256)中部署所需的三份文件。`motion.npz` 为选中的 `transfer16` 高层模型，`detector.npz` 和 `servo.npz` 是保持不变的检测器与低层控制器。还提供选中模型的无约束版本 `raw.npz`、5,000 步表征预训练权重 `pretrain.npz` 和从头联合训练的对照 `hybrid16.npz`。末段约束只使用视觉估计的目标。
+
+窗口中按空格暂停，左右键逐帧，C 切换镜头，M 接管，R 重置，Esc 退出。要复测扰动条件或导出三机位回放，可执行下面的命令。
+
+```bash
+./am eval --pretrained --seed 254001 --episodes 30 --visual-randomization \
+  --saturation --drag --observation-noise 0.002 --out outputs/jepa-stress
+./am eval --pretrained --seed 254001 --video ee base scene --size 192 --out outputs/jepa/release-video
+./am python -m ambench_jax.playback --input outputs/jepa/release-video --gif
+```
 
 ## 2. 最小完整实验
 

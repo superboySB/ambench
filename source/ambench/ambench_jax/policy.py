@@ -85,7 +85,8 @@ class WristTracker:
         self.goal = np.r_[depth, np.median(lateral[-5:], axis=0)]
 
     def locate(self, env: Environment, obs: dict) -> np.ndarray:
-        self.update(env.render("ee", self.size), obs)
+        self.wrist_image = env.render("ee", self.size)
+        self.update(self.wrist_image, obs)
         if self.goal is None:
             raise RuntimeError("No red cap in the initial wrist image")
         return self.goal
@@ -124,9 +125,12 @@ class PressMotion(WristTracker):
     """Adapt a sampled motion to a continuously re-estimated image target."""
 
     def __init__(self, path: Path, seed: int, low_level: Path | None = None) -> None:
+        from ambench_jax_learn.jepa import FORMAT, JepaMotion
         from ambench_jax_learn.trajectory import MotionPolicy
 
-        self.model = MotionPolicy(path, seed)
+        with np.load(path, allow_pickle=False) as snapshot:
+            self.jepa = "policy" in snapshot and snapshot["policy"].item() == FORMAT
+        self.model = JepaMotion(path) if self.jepa else MotionPolicy(path, seed)
         self.servo = VisualServo(low_level) if low_level else None
 
     def reset(self, env: Environment, obs: dict) -> None:
@@ -135,16 +139,46 @@ class PressMotion(WristTracker):
             self.servo.reset(env, obs)
         self.start = self.command.copy()
         self.destination = self.locate(env, obs).copy()
-        self.motion = self.model.sample(self.destination - self.start)
-        self.motion[:, -1] = np.clip(self.motion[:, -1], -1.0, 1.0)
+        if self.jepa:
+            from ambench_jax_learn.jepa import FRAMES
+
+            self.motion = np.zeros((FRAMES, 4))
+            self.previous = np.array([0.0, 0.0, 0.0, 1.0])
+            self.planned_until = 0
+            self._replan(0, obs)
+        else:
+            self.motion = self.model.sample(self.destination - self.start)
+            self.motion[:, -1] = np.clip(self.motion[:, -1], -1.0, 1.0)
         self.times = np.linspace(0, self.model.duration, len(self.motion))
+
+    def _replan(self, index: int, obs: dict) -> None:
+        state = np.r_[obs["ee_pos"] - self.start, obs["gripper_width"]]
+        chunk = self.model.chunk(index, state, self.wrist_image, self.destination - self.start, self.previous)
+        stop = min(index + len(chunk), len(self.motion))
+        # Preserve the current waypoint and fade into the new chunk over the
+        # next two frames. Keep one episode clock throughout all replans.
+        overlap = max(0, min(3, self.planned_until - index, stop - index))
+        if overlap:
+            old = self.motion[index : index + overlap]
+            weight = np.arange(overlap)[:, None] / overlap
+            old += weight * (chunk[:overlap] - old)
+        self.motion[index + overlap : stop] = chunk[overlap : stop - index]
+        self.planned_until = stop
+        self.next_plan = index + self.model.config.replan
 
     def act(self, env: Environment, obs: dict) -> tuple[np.ndarray, np.ndarray | None]:
         tick = env.steps - self.start_tick
         if tick and tick % 12 == 0:
             self.locate(env, obs)
         self.destination += 0.035 * (self.goal - self.destination)
+        if self.jepa:
+            last = len(self.motion) - 1
+            index = min(last, tick * last // self.model.duration)
+            if index >= self.next_plan:
+                self._replan(index, obs)
         progress, y, z, grip = [np.interp(tick, self.times, col) for col in self.motion.T]
+        if self.jepa:
+            self.previous = np.array([progress, y, z, grip])
         target = self.start + progress * (self.destination - self.start) + [0.0, y, z]
         if self.servo is not None:
             return self.servo.track(tick, target, obs, grip, moving=True)

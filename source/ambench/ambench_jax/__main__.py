@@ -133,6 +133,7 @@ def main() -> None:
     modes.add_argument("--hold", action="store_true", help="Hold the initial pose with open fingers")
     modes.add_argument("--servo", type=Path)
     modes.add_argument("--motion", type=Path)
+    modes.add_argument("--pretrained", action="store_true", help="Use the verified JEPA-ACT PressButton bundle")
     modes.add_argument("--checkpoint", help="Local ACT/DP checkpoint or HTTP policy URL")
     parser.add_argument("--ensemble-with", type=Path, help="Average plans with a second compatible local checkpoint")
     parser.add_argument(
@@ -155,6 +156,15 @@ def main() -> None:
     if args.command == "list":
         print("\n".join(sorted(PROFILES)))
         return
+    if vars(args).pop("pretrained"):
+        if args.task != DEFAULT or args.command == "matrix" or args.detector or args.low_level:
+            parser.error("--pretrained contains the UAQuad PressButton detector, motion and servo")
+        from .pretrained import resolve
+
+        try:
+            args.motion, args.detector, args.low_level = resolve()
+        except (ValueError, OSError) as error:
+            parser.error(str(error))
     if args.episodes < 1 or (args.steps is not None and args.steps < 1) or args.task not in PROFILES:
         parser.error("Use a registered task and positive episode and step counts")
     if args.research_visuals and (args.command == "matrix" or PROFILES[args.task].task != "PressButton"):

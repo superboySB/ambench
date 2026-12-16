@@ -1,6 +1,6 @@
 # 迁移与实验记录
 
-基准为本库 `research@ca6fdc2d32c1a033c5d246483df0fd3dbb4e56f0`。可用 `git show research:usage.md`、`git show research:uaquad.md`、`git show research:tilting.md` 和 `git show research:extensions.md` 复核原始协议和成绩。下表报告本次实跑的结果，原分支与新分支的几何、图像、动力学、随机序列和部分策略架构不同。相同种子编号不保证生成相同场景。成功次数相同只支持该任务和该批次上的观察，不能证明跨引擎或全套模型精度等价。
+基准为本库 `research@ca6fdc2d32c1a033c5d246483df0fd3dbb4e56f0`。可用 `git show ca6fdc2:usage.md`、`git show ca6fdc2:uaquad.md`、`git show ca6fdc2:tilting.md` 和 `git show ca6fdc2:extensions.md` 复核原始协议和成绩。下表报告本次实跑的结果，原分支与新分支的几何、图像、动力学、随机序列和部分策略架构不同。相同种子编号不保证生成相同场景。成功次数相同只支持该任务和该批次上的观察，不能证明跨引擎或全套模型精度等价。
 
 ## 迁移边界
 
@@ -17,8 +17,8 @@
 后五个分支把镜像定义放在 `docker/`。这里采用它们的运行方式和训练/评测分工。实际使用 AM-Bench 的机器人、任务和学习模块。未引入 Crazyflow 代码包作为运行依赖，也没有把导航、竞速等无关任务并入 AM-Bench 注册表。
 
 - `research` 中的 106 个 ID 与 `./am list` 逐项相同。按字节排序、逐行加换行符后的 SHA-256 为 `20373b8e773abd2290c361f92328592e404a5641a91855e94b93f532e05d1cf8`。
-- [五种本体](source/ambench/ambench_jax/assets/README.md)按质量、运动链、初始夹持中心、相机和动作坐标校核。三份 Scorpion URDF 与基准字节一致。碰撞和渲染采用参数化几何，六旋翼偏航惯量作可行性修正，Omni 的旋转夹爪用对称滑动指近似。机械臂逆解和全身 MPC 重新实现。完整上游材质库、场景网格、自碰撞、原求解器及全部驱动约束未逐项复刻。
-- [12 类任务](source/ambench/ambench_jax/tasks/README.md)的默认脚本种子 42、43、44 为 106/106、105/106、105/106。两次超时均为 UAHexa PullLever，种子 43 和 44。UAQuad 51/52、OmniHexa 61/62 的 12 族 PID 脚本合计 48/48。种子 42 换成 `--ik bounded` 为 89/106。
+- [五种本体](source/ambench/ambench_jax/assets/README.md)按质量、运动链、初始夹持中心、相机和动作坐标校核。三份 Scorpion URDF 与基准字节一致。默认以参数化几何做碰撞和渲染。加 `--robot-meshes outputs/scorpion-meshes` 使用原始外观网格。转换器检查了 75 个实例的包围盒，误差不超过 1 μm。五种 PID 本体在按钮种子 42 的逐步广义位置与默认渲染完全相同。六旋翼偏航惯量作可行性修正，Omni 的旋转夹爪用对称滑动指近似接触。机械臂逆解和全身 MPC 重新实现。完整上游材质库、场景网格、自碰撞、原求解器及全部驱动约束未逐项复刻。
+- [12 类任务](source/ambench/ambench_jax/tasks/README.md)的默认脚本在种子 42、43、44 均为 106/106，累计 **318/318**。合并验证无缺失、重复、超时或截断，平均跟踪 RMSE 为 34.2 mm。UAHexa PullLever 曾在 43、44 超时。调整插入深度、进杆速度和腕部路径后，原判据、碰撞和随机分布不变。额外种子 88000–88009、89000–89009 共 19/20，88003 在 38.37° 超时。第二组平均跟踪 RMSE 408.6 mm，持续施力时指令与末端偏差较大。此前版本的 UAQuad 51/52、OmniHexa 61/62 的 12 族 PID 脚本合计 48/48。此前版本的种子 42 换成 `--ik bounded` 为 89/106。
 - `59ef3ce` 的脚本在 42–44 共通过 314/318。将 UAHexa 投掷起止点向筐移动 0.17 米、FAHexa 按筐的位置调整起止点后，之前超时的两次投球均成功，重测全部环境共通过 316/318。UAHexa PID 和 FAHexa PID、L1、MPC 四组投球脚本在种子 0–9、42–44、51、52、61、62、89、99、100 从 62/80 提升到 80/80。额外测试 1000–1019 成功 78/80，UAHexa 在 1003、1008 投过了目标。
 - 默认理想分配可产生负推力或高于 23 N 的推力。例如 FAHexa PID PullLever 种子 42 的 1,067 步中，31.4% 存在越界。跟踪日志区分限幅开关、接触或越过推力界限、实际越界。不能把默认成功率当作实机成绩。
 - 本地完整 Docker 评测用 MuJoCo 3.3.7、CPU OSMesa。服务器上筛选通用模型用 MuJoCo 4.0.0、CPU OSMesa 和单卡 JAX。所有按钮任务均以实际柱塞行程至少 4 mm 为成功，2,400 个控制步超时。网络不读取场景目标真值，脚本专家可读取。
@@ -68,8 +68,10 @@
 | `combined-filtered` | 平滑后复核 | 33001–33030 | 30/30 | 20.5 mm |
 | `combined-fresh` | 平滑，新种子 | 103001–103030 | 30/30 | 20.4 mm |
 | `combined-stress` | 平滑，同批视觉随机化与推力限幅 | 103001–103030 | 30/30 | 20.4 mm |
+| `combined-independent` | 独立复测 | 173001–173030 | 30/30 | 20.2 mm |
+| `combined-independent-stress` | 独立复测，同批视觉随机化与推力限幅 | 173001–173030 | 30/30 | 20.1 mm |
 
-调整前已经查看 23001 和 33001 开头两批结果，因此将复核和新种子分开报告。两组 103001 开头的试验共享种子。该方案依赖相机标定、显式定位和轨迹参数化，不能用这些成绩推断下文通用图像 DP 的精度。复现命令见 [README 第 2 节](README.md)。
+调整前已经查看 23001 和 33001 开头两批结果，因此将复核和新种子分开报告。103001 和 173001 开头的两批各自复用了相同种子测试视觉随机化和推力限幅。该方案依赖相机标定、显式定位和轨迹参数化，不能用这些成绩推断下文通用图像 DP 的精度。复现命令见 [README 第 2 节](README.md)。
 
 ### 快照核验
 
@@ -136,15 +138,61 @@
 
 本地 `ambench:jax-cpu` 的 JAX 0.8.1 和 MuJoCo 3.3.7 用同一份已锁定的 10,000 步权重重测。执行 8 步时，23001–23010 为 9/10，33001–33030 为 24/30。执行 12 步时，33001–33030 为 28/30，超时种子为 33013、33030。这里没有在本地重新选模。镜像、硬件和库版本会影响同一策略的闭环结果。通用视觉 DP 在原协议下仍有精度差距。
 
+### 通用图像 DP 加入已发指令与回合计时
+
+在同一组 MuJoCo 示范上比较有无颜色增强。数据摘要 `b9840e48d656ceb0ad2afb082b6f1addb3cdb108505bcbcc73e73404d6938222`。按完整回合划分为 93,773 个训练窗口和 22,547 个验证窗口。每个窗口以刚发出的指令为起点，监督随后 16 个插值段的末端动作。网络仍需从图像定位目标。两组均在本地 RTX 4070 Ti SUPER 的 CUDA 容器中先短训 100 步、推理 128 步，再从头连续训练 40 轮，共 58,640 次更新。每 7,330 步保存一次。选模与终评均使用本地 CPU 镜像，策略种子固定 42。完整命令见 [README 第 3 节](README.md)。
+
+| 配置 | 100 步验证损失 | 末轮验证损失 | 选中步数 | 选中验证损失 | 筛选 23001–23010 | 终评 33001–33030 | 终评跟踪 RMSE |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 原色 `history-dp` | 0.06953 | 0.004501 | 7,330 | 0.001867 | 10/10 | 29/30 | 65.0 mm |
+| 颜色增强 `color-dp` | 0.07105 | 0.004128 | 7,330 | 0.001829 | 10/10 | **30/30** | 39.0 mm |
+
+| 选中模型 | 测试种子 | 环境 | 成功 | 跟踪 RMSE | 超时种子 |
+| --- | --- | --- | ---: | ---: | --- |
+| 原色 | 123001–123030 | 默认 | 30/30 | 36.4 mm | 无 |
+| 颜色增强 | 123001–123030 | 默认 | 30/30 | 77.1 mm | 无 |
+| 原色 | 123001–123030 | 视觉随机化和推力限幅 | 22/30 | 151.2 mm | 123001、123003、123015、123016、123018、123020、123021、123023 |
+| 颜色增强 | 123001–123030 | 视觉随机化和推力限幅 | 29/30 | 58.4 mm | 123020 |
+| 颜色增强 | 133001–133030 | 独立新种子，默认 | 28/30 | 93.7 mm | 133008、133017 |
+
+原色模型在 33008 超时，另用原始外观网格测试 13101–13103 为 2/3，13102 超时。颜色增强模型在 34002 独立复测为 1/1，1,219 步，按压 5.17 mm。相同的 30/30 表示这批闭环的成功次数达到历史值。全新种子、图像风格和跟踪误差仍有差异。
+
+两个模型的权重 SHA-256 分别为 `7e885f5185492256d52e8926252d52d3706eedc5c6bd4e380f7f156e781b02f5` 和 `f57fab6d6fdc31cfcf815b61819438810f026ee90d30fb0b1f32957e00652088`。原色模型终评的 90 段 192×192 H.264 共 26,031 帧已逐帧解码。无录像复跑的 30 次结果一致。核验工具检查筛选报告、锁定文件、选中快照与终评报告之间的摘要、排名、种子、逐回合判据和汇总。要比对外部保存的终评摘要，可加 `--results-sha256`。本次颜色增强模型的 `results.json` 为 `395520952226c2745463f8a46297091b9b15a9f9e1732104b0f9e3ee6a4812c5`。不同软件版本、记录字段或路径都会改变文件摘要。
+
+在 `outputs/color-final-video` 用颜色增强模型单独补录 33001–33030，三路共 90 段、25,770 帧，全部通过核验，逐回合步数、成功、超时、跟踪误差和柱塞行程与锁定终评一致。补录的结果文件 SHA-256 为 `608856e2259d33f3c420504eb20123c53e95637b561306fcf627cff03f922b63`。
+
+本次用 `ambench_jax_learn.audit` 核验了 12 组选模与终评报告。每组含 8 个候选各 10 次筛选和 30 次锁定终评，合计 1,320 回合，均无提前截断。两套三机位录像共 180 段、51,801 帧。核验通过表示记录和计分一致，其中包含超时失败的回合。
+
+### 重复训练与数值差异
+
+将待提交文件导出到空目录，训练集只读挂载，重复一次颜色增强模型的 40 轮训练。两次 `config.json` 字节相同，8 份快照的参数均有差异。重新筛选后第二次锁定第 29,320 步，筛选 10/10，终评 28/30，平均跟踪 RMSE 38.0 mm，33008、33013 超时。重复训练选中权重的 SHA-256 为 `81625a13ea4b46ce102c1d654550d392da513366ee28948fe567ebd168b84612`。首次 30/30 不能用作每次重训的保证。
+
+用 [README 第 3 节](README.md) 的 `--deterministic` 复核，在两个独立的 GPU 容器中各训练 1,000 步，第 500 和 1,000 步快照分别逐字节相同。1,000 步快照 SHA-256 为 `a03c5d89bbaf7b7f56eb0bf225f682f94a82b89c7d3b30eb8f92c080bc7c091f`，验证损失 0.007319。
+
+随后从头训练 40 轮，共 58,640 次更新，最后一步验证损失 0.004467。按同一规程筛选 8 份快照，锁定第 14,660 步，验证损失 0.004024，筛选 10/10。33001–33030 终评 **30/30**，平均跟踪 RMSE 31.2 mm。选中权重 SHA-256 为 `b2b4e71ace47cfa75b5c5a30956662a6a04b92f2c2a546bc6d783a5c29db646c`。
+
+在独立容器中再从头训练 40 轮，输出到 `outputs/fixed-repeat`。用 `cmp` 核对，配置和全部 8 份检查点逐字节相同。用重复训练的第 14,660 步权重执行相同终评，仍为 **30/30**。逐回合核验通过。两次训练均使用同一台 RTX 4070 Ti SUPER、同一镜像、同一数据集与种子，未验证跨硬件或跨版本逐字节复现。
+
+另取 183001–183030，在同一批场景中比较三份已锁定的策略。显式定位的组合策略与两份图像 DP 的观测和控制逻辑不同。结果表明，固定 GPU 算法仍需单独评估新场景下的成功率。
+
+| 结果目录 | 按钮策略 | 成功 | 平均跟踪 RMSE | 超时种子 |
+| --- | --- | ---: | ---: | --- |
+| `fixed-fresh` | 确定性训练的图像 DP | 27/30 | 65.9 mm | 183002、183027、183029 |
+| `color-paired` | 首轮默认 GPU 训练的图像 DP | 30/30 | 38.1 mm | 无 |
+| `combined-paired` | 像素分类器、高层 DP、低层伺服 | 30/30 | 20.0 mm | 无 |
+
 ### 复现实跑
 
-本次服务器使用 `crazyflow:dani-yopo`，镜像 ID `sha256:f5680e4a1da25b23d39dc7da0252c35db68fa691db71f4f4022247a3d5cb291f`，JAX 0.12.0.1、Flax 0.12.12、Optax 0.2.9、NumPy 2.5.5、MuJoCo 4.0.0。额外的 PyArrow 和 PyAV 放到容器可见的 `outputs/packages`。使用本仓库自建的 CUDA 镜像时已经包含这些依赖，删除下面的 `--image crazyflow:dani-yopo` 即可。驱动正常的机器再省去 `--matched`。
+本次服务器使用 `crazyflow:dani-yopo`，镜像 ID `sha256:f5680e4a1da25b23d39dc7da0252c35db68fa691db71f4f4022247a3d5cb291f`，JAX 0.12.0.1、Flax 0.12.12、Optax 0.2.9、NumPy 2.5.5、MuJoCo 4.0.0。额外的 PyArrow 和 PyAV 放到容器可见的 `outputs/packages`。若在服务器上用 `./am build` 和 `./am --gpu 6 build` 构建了 CPU 和 CUDA 镜像，两者都已包含这些依赖，删除下面的 `--image crazyflow:dani-yopo` 即可。驱动正常的机器再省去 `--matched`。
 
 ```bash
 # 本地先按 README 生成 outputs/rgb100，然后同步到数据盘
 rsync -aR outputs/rgb100 tencent-231:/diff/dzp_is_sb/ambench-jax/
+```
 
-# 在服务器项目根目录执行，先确认两卡均空闲
+按 [README 第 6 节](README.md) 确认两张卡空闲后，以下步骤在服务器项目根目录执行。
+
+```bash
 gpu6=(./am --gpu 6 --matched --image crazyflow:dani-yopo)
 gpu7=(./am --gpu 7 --matched --image crazyflow:dani-yopo)
 # 仅在复用的镜像缺少这两项时执行
@@ -182,9 +230,96 @@ data=../ambench-research/datasets/act-absolute-full40k-gen01/uaquad_pressbutton_
   --steps 20000 --out outputs/motion-long
 ```
 
+## 用研究归档复核动作坐标与训练
+
+以下实验也使用本地 Docker 中的 CUDA 训练和 CPU 评测。原始归档只读。复现时先在服务器项目根目录运行下列两次解码。旧按钮数据的 `outputs/train64` 如果已由上节生成，直接复用。擦窗的 100 条轨迹跨 95 个文件，解码按实际轨迹索引进行。
+
+```bash
+press=../ambench-research/datasets/act-absolute-full40k-gen01/uaquad_pressbutton_fulltrain_v1/lerobot
+wipe=../ambench-research/datasets/extensions-20261015/uaquad_wipe_window_fulltrain_framev2_v1/lerobot
+./am --image crazyflow:dani-yopo --dataset-mount "$press" python -m ambench_jax.demos \
+  --dataset /dataset --out outputs/train64 --workers 10
+./am --image crazyflow:dani-yopo --dataset-mount "$wipe" python -m ambench_jax.demos \
+  --dataset /dataset --out outputs/wipe64 --workers 12
+```
+
+本机取回两批数据，按[本体网格说明](source/ambench/ambench_jax/assets/README.md#原始本体网格)完成转换，再运行以下命令。
+
+```bash
+root=/diff/dzp_is_sb/ambench-jax
+rsync -az "tencent-231:$root/outputs/train64" "tencent-231:$root/outputs/wipe64" outputs/
+./am python -m ambench_jax.demos --dataset outputs/train64 --out outputs/train64-tool \
+  --size 64 --link-to-tool UAQuad
+legacy=(train --policy dp --visual-plan --command-history --image-size 64 --batch-size 64
+        --dataset outputs/train64-tool --train-episodes 80 --color-jitter)
+appearance=(--size 384 --research-visuals --robot-meshes outputs/scorpion-meshes)
+./am --gpu 0 "${legacy[@]}" --steps 100 --out outputs/legacy-short
+./am eval --checkpoint outputs/legacy-short/latest.npz "${appearance[@]}" --seed 13105 --steps 128
+./am --gpu 0 "${legacy[@]}" --epochs 40 --save-every 5780 --log-every 500 --out outputs/legacy-dp
+./am python -m ambench_jax_learn.select --run outputs/legacy-dp "${appearance[@]}" \
+  --require-eight --out outputs/legacy-select
+./am python -m ambench_jax_learn.audit --input outputs/legacy-select
+./am eval --checkpoint outputs/legacy-select/selected.npz "${appearance[@]}" \
+  --seed 143001 --episodes 30 --out outputs/legacy-fresh
+./am play --checkpoint outputs/legacy-select/selected.npz "${appearance[@]}"
+```
+
+### UAQuad 按钮 DP
+
+原数据的实测姿态相对于连杆，命令姿态已在工具坐标系中。转换时分别处理两者的位置和姿态。全部 102,307 帧 RGB 和夹爪宽度逐值不变，转换动作相对 `Robot.link_action_to_tool` 的最大绝对差为 7.16×10⁻⁸。已转换模型在推理时不要再加 `--research-state`。按历史相机分辨率渲染后缩到 64×64，使用原始本体网格和近似的历史墙面与按钮配色。新渲染的指尖在 384 像素腕部图的第 263 行出现，历史视频约为 268 行，默认方盒为 317 行。相机标定保持一致。
+
+100 步验证损失 0.08035。训练 73,953 个窗口，每轮 1,156 次更新，40 轮 46,240 次更新，末轮验证损失 0.001415。与最早的 46,480 次更新差异来自每个窗口的最后一个目标需要完整的 6 个控制步。筛选锁定第 28,900 步，验证损失 0.001393，筛选 10/10。权重 SHA-256 为 `9f04e5c2d21e4304d0c393ba077f38d754745b8f42a8bf3720ee9f04e0b819d7`。
+
+33001–33030 终评成功 28/30，平均跟踪 RMSE 171.7 mm。33011、33013 超时。新种子 143001–143030 为 29/30，平均跟踪 RMSE 96.1 mm，143018 超时。失败时末端高度偏离，指令越过墙面，接触阻止机器人继续前进，三个超时回合的跟踪 RMSE 都超过 1.9 m。另在 153001–153020 对照每次执行 4、6、8、12、16 步，分别成功 18、16、20、16、16 次。保留默认每次执行 8 步。
+
+#### 测量噪声和两个模型的联合推理
+
+用相同示范再训练一份模型，给归一化后的实测状态加标准差 0.12 的高斯噪声。短训 100 步验证损失 0.08055。长训 46,240 步，选中第 17,340 步，验证损失 0.001367，筛选 10/10，原终评 28/30，跟踪 RMSE 136.5 mm，33001、33014 超时。权重 SHA-256 为 `8042965ca425670b55ae60a5f95d1eebe1ddf85c76fc66f57236a68127e52ce5`。
+
+两份已锁定的模型使用相同的观测、随机种子和已执行指令。分别解码到世界坐标系后取平均，旋转使用最短弧中点。两个模型的结构、动作布局和时序必须一致。两者联合推理的开发集 153001–153020 为 20/20，平均跟踪 RMSE 从第一份模型的 30.7 mm 降到 26.9 mm。另测 135 mm 目标距离上限，开发集 19/20。该上限取前 80 条示范中指令到实测位置距离第 99.9 百分位的近似值，每个 120 Hz 控制步约束位置指令。默认关闭。
+
+| 模型组合 | 33001–33030 | 143001–143030 | 新种子 163001–163030 | 合计 | 跟踪 RMSE |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 两个模型等权平均 | 29/30 | 30/30 | 29/30 | 88/90 | 98.4 mm |
+| 同一组合加 135 mm 上限 | 29/30 | 29/30 | 25/30 | 83/90 | 30.4 mm |
+
+以上均为锁定单模型之后的补充对照，两个模型的结果不能用作单个模型的成绩。复用本节的 Bash 数组。
+
+```bash
+./am --gpu 0 "${legacy[@]}" --state-noise 0.12 --steps 100 --out outputs/noise-short
+./am eval --checkpoint outputs/noise-short/latest.npz "${appearance[@]}" --seed 13505 --steps 128
+./am --gpu 0 "${legacy[@]}" --state-noise 0.12 --epochs 40 --save-every 5780 --log-every 500 --out outputs/noise-dp
+./am python -m ambench_jax_learn.select --run outputs/noise-dp "${appearance[@]}" --require-eight --out outputs/noise-select
+./am python -m ambench_jax_learn.audit --input outputs/noise-select
+pair=(--checkpoint outputs/legacy-select/selected.npz "${appearance[@]}" --ensemble-with outputs/noise-select/selected.npz)
+for seed in 33001 143001 163001; do
+  ./am eval "${pair[@]}" --seed "$seed" --episodes 30 --out "outputs/paired-$seed"
+  ./am eval "${pair[@]}" --max-target-distance 0.135 --seed "$seed" --episodes 30 --out "outputs/bounded-pair-$seed"
+done
+./am python -m ambench_jax.matrix outputs/paired-{33001,143001,163001}/results.json \
+  --expect-count 90 --expect-families 1 --output outputs/paired-all.json
+./am play "${pair[@]}" --seed 143001
+```
+
+### UAQuad 擦窗 ACT
+
+使用原始连杆坐标，运行时加 `--research-state`。100 条轨迹共 186,870 帧，训练 24,726 个窗口，留出 6,379 个。100 步短训验证损失 0.48120，128 步推理正常。40,000 步长训后，8 个候选在 43001–43010 均为 0/10。按留出损失选中第 40,000 步，损失 0.05634。53001–53030 终评为 **0/30**，全部超时，无污点被清除，跟踪 RMSE 134.4 mm。与 `research:extensions.md` 的历史结果相同，两者都没有学会擦窗。权重 SHA-256 为 `41a3ab577c4174382ff84649654abeb3a2bb7529a57e10da8eb064c39ad1fe1d`。
+
+```bash
+wipe_task=WipeWindow-Am-UAQuad-Abs-PID-Direct-v0
+act=(train --dataset outputs/wipe64 --train-episodes 80 --policy act --image-size 64 --batch-size 8)
+./am --gpu 0 "${act[@]}" --steps 100 --out outputs/wipe-short
+./am eval --task "$wipe_task" --checkpoint outputs/wipe-short/latest.npz \
+  --research-state --size 64 --seed 19001 --steps 128
+./am --gpu 0 "${act[@]}" --steps 40000 --save-every 5000 --log-every 500 --out outputs/wipe-act
+./am python -m ambench_jax_learn.select --task "$wipe_task" --run outputs/wipe-act \
+  --research-state --require-eight --size 64 --selection-seed 43001 --final-seed 53001 --out outputs/wipe-select
+./am python -m ambench_jax_learn.audit --input outputs/wipe-select
+```
+
 ## 远程大模型、数据和 GUI
 
-- 用数据盘归档镜像在 GPU 7 上依次恢复真实的 π₀ 和 π₀.₅ 单任务 20,000 步模型，SSH 回环转发至本地原生 MuJoCo。各运行 50 次推理、2,400 步、种子 42。两次都超时，跟踪 RMSE 分别为 145.4 和 127.4 mm。无新大模型训练。详见[归档复现与清单哈希](source/ambench_learn/ambench_jax_learn/README.md)。
+- 用数据盘归档镜像在 GPU 7 上依次恢复真实的 π₀ 和 π₀.₅ 单任务 20,000 步模型，SSH 回环转发至本地原生 MuJoCo。最初的协议各运行 50 次推理、2,400 步、种子 42。两次都超时，跟踪 RMSE 分别为 145.4 和 127.4 mm。随后按回合重置采样密钥，修正首段插值，在服务器 CPU 上复测。原始网格、历史配色、每次执行 16 个动作时，两个模型都在 42 按下按钮。此次未训练大模型。详见[归档复现与清单哈希](source/ambench_learn/ambench_jax_learn/README.md)。
 - FAHexa BaseJoint 双相机录制 1,123 帧。LeRobot v3 导出后两路 RGB 逐像素相同，重放成功，状态最大绝对差 1.19×10⁻⁷，UMI Zarr v2 导出与验证通过。v2.1 转换已用合成数据验证，尚未通过完整上游 LeRobot 集成测试。
 - 本地 X11 窗口已启动实际策略，含高层 DP 与低层伺服组合。Docker Xvfb 用按键测试暂停、步进、回放、换机位、手动接管、夹爪、重置、变速和退出。交互录制 1,110 帧后导出再重放成功，状态最大绝对差 2.38×10⁻⁷。三路 MP4 各解码 274 帧，已生成离线页面和 92 帧 GIF。Chrome 143 无头浏览器实测三路同步播放、空格暂停、进度跳转、变速和右方向键步进。跳至 2 秒并前进一帧后，三路均为 2.033332 秒。未验证实体手柄。
-- 独立 OpenPI 镜像在 RTX 4070 上成功加载两种配置并执行 JAX 0.5.3 GPU 计算，训练、服务命令均可加载。主 CPU 和 CUDA 镜像也已实际构建。相机、力控、JAX 梯度、可复现重置、ACT/DP 续训、HTTP、数据和播放工具等检查使用 `./am test -q`，共 91 项通过。训练时间和库版本随硬件而变，跨版本的数值及渲染顺序可能影响闭环。
+- 独立 OpenPI 镜像在 RTX 4070 Ti SUPER 上成功加载两种配置并执行 JAX 0.5.3 GPU 计算，训练、服务命令均可加载。主 CPU 和 CUDA 镜像也已实际构建。相机、力控、JAX 梯度、可复现重置、ACT/DP 续训、HTTP、数据和播放工具等检查使用 `./am test -q`，共 188 项通过。训练时间和库版本随硬件而变，跨版本的数值及渲染顺序可能影响闭环。

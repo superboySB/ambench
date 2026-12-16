@@ -2,7 +2,20 @@
 
 `jax` 基于 AM-Bench `research@ca6fdc2`。在 Linux 上用 Docker 管理依赖，用 JAX、Flax、Optax 训练，用原生 MuJoCo 进行接触仿真、评测、录制和交互。主流程只需本仓库和 Docker。无需在宿主安装 Python 环境、仿真 SDK 或下载训练数据。
 
-**先看验证范围**　12 个任务族、5 种本体、106 个注册 ID。种子 42 默认脚本成功 106/106，42–44 合计 316/318。UAQuad 按钮任务从新示范训练的目标条件 DP 在 33001–33030 成功 30/30。组合像素分类器、高层 DP 和低层伺服后，在新种子 103001–103030 上成功 30/30，同批加入视觉随机化和推力限幅也成功 30/30。直接从腕部图像和本体状态预测动作的通用 DP 加入辅助监督后，在 33001–33030 从 6/30 提高到 25/30，仍低于历史的 30/30。详见[实验记录与限制](RESULTS.md)。
+**验证范围**　12 个任务族、5 种本体、106 个注册 ID。默认脚本专家在种子 42–44 合计成功 **318/318**。学习策略单独计分。
+
+| UAQuad 任务和策略 | 成功次数 | 条件 |
+| --- | ---: | --- |
+| 按钮 · JAX 图像 DP，新示范 | **30/30、28/30** | 两次独立的默认 GPU 长训，终评种子 33001–33030。首轮达到历史成功次数，另测 133001–133030 为 28/30。 |
+| 按钮 · 同一训练配置加 `--deterministic` | **30/30、30/30** | 两次 40 轮长训的 8 份检查点逐字节相同。第 14,660 步在 33001–33030 终评，另测 183001–183030 为 27/30。 |
+| 按钮 · JAX 图像 DP，原始示范 | 28/30 | 原始网格、近似历史配色，另测 143001–143030 为 29/30。 |
+| 按钮 · 像素分类器、高层 DP 和低层伺服 | 60/60 | 103001–103030 和 173001–173030，两批加入视觉随机化和推力限幅后也成功 60/60。 |
+| 按钮 · 归档 π₀、π₀.₅ | 2/3、3/3 | 原网格、近似研究配色，种子 42–44，每次执行 16 个动作。8 步配置的种子 42 均超时。 |
+| 擦窗 · JAX ACT，原始示范 | 0/30 | 与历史结果一致，尚未学会擦窗。 |
+
+同一批种子的成功次数不能代表所有场景或所有策略。历史示范重训、独立新种子和失败记录见[实验记录与限制](RESULTS.md)。
+
+首次使用先完成第 1 节。要复现通用图像 DP，直接执行第 3 节的 100 条示范、短训、长训、选模、终评和 GUI 命令。要分别训练高低层网络并联合推理，按第 2 节执行。
 
 ## 1. 配置和首次运行
 
@@ -26,7 +39,9 @@ nvidia-smi
 ./am --gpu 0 python -c 'import jax; print(jax.devices())'
 ```
 
-`./am` 选择 `ambench:jax-cpu` 或 `ambench:jax-cuda`。构建文件在 [docker/](docker/)，基础镜像固定到摘要，Python 3.12，JAX 0.8.1，MuJoCo 3.3.7。默认 CPU 评测走 OSMesa。使用 `--gpu N` 只开放卡 N，容器内对应 `CudaDevice(id=0)`。代码挂在 `/work`，默认只读。运行输出、临时目录、HOME 和编译缓存放在仓库 `outputs/` 中，均不入 Git。外部数据用 `./am --dataset-mount <目录> ...` 只读挂到 `/dataset`。镜像构建缓存由 Docker 管理。
+`./am` 选择 `ambench:jax-cpu` 或 `ambench:jax-cuda`。构建文件在 [docker/](docker/)，基础镜像固定到摘要，Python 3.12，JAX 0.8.1，MuJoCo 3.3.7。默认 CPU 评测走 OSMesa。使用 `--gpu N` 只开放卡 N，容器内对应 `CudaDevice(id=0)`。代码挂在 `/work`，默认只读。外部数据用 `./am --dataset-mount <目录> ...` 只读挂到 `/dataset`。
+
+运行输出、临时目录、HOME 和编译缓存放在仓库 `outputs/` 中，均不入 Git。启动器将 `TMPDIR` 指向 `outputs/tmp`，容器内为 `/work/outputs/tmp`。GUI 只读挂载宿主的 `/tmp/.X11-unix` 显示套接字。镜像和构建缓存由 Docker 管理，运行前请确认上面查到的 Docker 存储路径有足够空间。
 
 ## 2. 最小完整实验
 
@@ -87,6 +102,10 @@ combined=(--motion "$motion" --detector "$detector" --low-level "$servo")
 ./am eval "${combined[@]}" --seed 103001 --episodes 30 --out outputs/combined-fresh
 ./am eval "${combined[@]}" --seed 103001 --episodes 30 --visual-randomization --saturation \
   --out outputs/combined-stress
+./am eval "${combined[@]}" --seed 173001 --episodes 30 --out outputs/combined-independent
+./am eval "${combined[@]}" --seed 173001 --episodes 30 --visual-randomization --saturation \
+  --out outputs/combined-independent-stress
+./am eval "${combined[@]}" --seed 183001 --episodes 30 --out outputs/combined-paired
 ./am play "${combined[@]}" --seed 103001
 ```
 
@@ -98,7 +117,7 @@ combined=(--motion "$motion" --detector "$detector" --low-level "$servo")
 
 ## 3. 通用图像模仿学习与远程大模型
 
-通用模型用 `--checkpoint`，接受腕部 RGB 和本体状态。可先小规模训练验证安装。正式实验应重新采集完整训练集，改用空输出目录。默认模型预测 16 步、执行 8 步，按 20 Hz 规划、120 Hz 应用。`record` 和 `play` 加 `--base-rgb` 可以同步录制基座与腕部画面，主模型只用腕部画面。
+通用模型用 `--checkpoint`，接受腕部 RGB 和本体状态。可先小规模训练验证安装。正式实验应重新采集完整训练集，改用空输出目录。默认预测 16 步，动作间隔 50 ms，执行前 8 步后重新规划，即每 0.4 秒一次。按 120 Hz 插值执行。`record` 和 `play` 加 `--base-rgb` 可以同步录制基座与腕部画面，主模型只用腕部画面。
 
 ```bash
 ./am record --seed 51 --episodes 3 --size 64 --out outputs/rgb-demo
@@ -110,7 +129,118 @@ combined=(--motion "$motion" --detector "$detector" --low-level "$servo")
 ./am eval --checkpoint outputs/press-short/latest.npz --size 64 --steps 96
 ```
 
-要复现增加示范终点辅助监督的图像 DP，用第 2 节采集的 `rgb100` 运行以下命令。模型直接从腕部 RGB 和本体状态预测局部动作。只在训练和离线计算验证损失时读取示范末帧的位置。推理不需要检测器、相机外参或目标真值。
+### 用腕部相机、实测状态和上一条控制指令训练 DP
+
+使用第 2 节的 `outputs/rgb100`。如果已采集，跳过下方第一行。这个版本在上一条指令上预测增量，减少机械臂滞后对插值起点的影响。训练时随机调整图像亮度和颜色，额外学习从当前位置到示范终点的位移。部署只读取相隔 6 个控制步的两张腕部 RGB、实测状态、已经发出的指令和回合计时。无需相机标定、检测器或目标真值。
+
+```bash
+./am record --seed 10001 --episodes 100 --size 64 --out outputs/rgb100
+history=(train --policy dp --visual-plan --command-history --image-size 64
+         --batch-size 64 --dataset outputs/rgb100 --train-episodes 80)
+./am --gpu 0 "${history[@]}" --color-jitter --steps 100 --out outputs/color-short
+./am eval --checkpoint outputs/color-short/latest.npz --size 64 --seed 13104 --steps 128
+./am --gpu 0 "${history[@]}" --color-jitter --epochs 40 --save-every 7330 --log-every 500 --out outputs/color-dp
+./am python -m ambench_jax_learn.select --run outputs/color-dp --size 64 --require-eight --out outputs/color-select
+./am python -m ambench_jax_learn.audit --input outputs/color-select
+
+policy=outputs/color-select/selected.npz
+./am eval --checkpoint "$policy" --size 64 --seed 133001 --episodes 30 --out outputs/color-fresh
+./am eval --checkpoint "$policy" --size 64 --seed 183001 --episodes 30 --out outputs/color-paired
+./am eval --checkpoint "$policy" --size 64 --seed 123001 --episodes 30 --out outputs/color-matched
+./am eval --checkpoint "$policy" --size 64 --seed 123001 --episodes 30 \
+  --saturation --visual-randomization --out outputs/color-stress
+./am eval --checkpoint "$policy" --size 64 --seed 34002 \
+  --video scene base ee --video-size 192 --out outputs/color-video
+./am python -m ambench_jax.playback --input outputs/color-video --gif
+./am play --checkpoint "$policy" --size 64 --seed 34002
+```
+
+这批数据每轮 1,466 次更新，每 5 轮保存一次。换数据集时按 `config.json` 的 `epoch_steps` 调整保存间隔。选模用 23001–23010，比较八份快照，先比成功数，再比留出损失。程序写入 `locked.json` 后才在 33001–33030 终评。检查 `results.json` 的 `summary` 和逐回合记录。`audit` 检查摘要、排名与计分，`--require-success` 额外要求所有终评回合成功。在浏览器打开 `outputs/color-video/index.html` 查看种子 34002 的独立录像。
+
+如需保存全部 30 条终评录像，用已锁定的权重重新执行相同的种子，逐帧解码并比对结果。在浏览器打开 `outputs/color-final-video/index.html` 可以切换回合。下面最后一步额外检查能否复现首轮的 30 次成功。如果重训出现超时，去掉 `--require-success` 可单独核验录像和报告。
+
+```bash
+./am eval --checkpoint outputs/color-select/selected.npz --size 64 --seed 33001 --episodes 30 \
+  --video scene base ee --video-size 192 --out outputs/color-final-video
+./am python -m ambench_jax.playback --input outputs/color-final-video --gif
+./am python -m ambench_jax_learn.audit --input outputs/color-select \
+  --reference outputs/color-final-video/results.json --require-success
+```
+
+### 在固定硬件上复核 GPU 训练
+
+即使数据、随机种子、代码和镜像相同，GPU 选用的计算方法仍可能导致两次训练结果不同。可在 `train` 前加 `--deterministic`，关闭 XLA GPU 算法自动调优，限制非确定性算子，并固定 cuBLAS 工作区设置。此选项在本地镜像测试，可能降低吞吐量。使用原来的 `history` 数组、数据和 GPU，先在两个独立容器中核对短训检查点。
+
+```bash
+for run in 1 2; do
+  ./am --gpu 0 --deterministic "${history[@]}" --color-jitter --steps 1000 \
+    --save-every 500 --log-every 100 --out "outputs/fixed-$run"
+done
+sha256sum outputs/fixed-{1,2}/step-*.npz
+cmp outputs/fixed-{1,2}/step-0001000.npz
+./am eval --checkpoint outputs/fixed-1/latest.npz --size 64 --seed 13506 --steps 128
+./am --gpu 0 --deterministic "${history[@]}" --color-jitter --epochs 40 \
+  --save-every 7330 --log-every 500 --out outputs/fixed-dp
+./am python -m ambench_jax_learn.select --run outputs/fixed-dp --size 64 --require-eight --out outputs/fixed-select
+./am python -m ambench_jax_learn.audit --input outputs/fixed-select
+./am eval --checkpoint outputs/fixed-select/selected.npz --size 64 --seed 183001 --episodes 30 \
+  --out outputs/fixed-fresh
+./am play --checkpoint outputs/fixed-select/selected.npz --size 64
+```
+
+若需复核完整长训，在同一台机器上用新容器重新训练，逐个比较 8 份检查点。这里的 `cmp` 核对文件的每个字节。没有输出且退出码为 0 表示相同。
+
+```bash
+./am --gpu 0 --deterministic "${history[@]}" --color-jitter --epochs 40 \
+  --save-every 7330 --log-every 500 --out outputs/fixed-repeat
+(
+  set -e
+  cmp outputs/fixed-dp/config.json outputs/fixed-repeat/config.json
+  files=(outputs/fixed-dp/step-*.npz)
+  test "${#files[@]}" -eq 8
+  for file in "${files[@]}"; do
+    cmp "$file" "outputs/fixed-repeat/${file##*/}"
+  done
+)
+```
+
+本机首次确定性训练满 40 轮后选中了第 14,660 步。用重复训练中对应的文件直接复测，比较每回合的步数、成功、超时、跟踪误差和柱塞行程。若重新训练选中了其他步数，请以本次 `locked.json` 为准。
+
+```bash
+./am eval --checkpoint outputs/fixed-repeat/step-0014660.npz --size 64 \
+  --seed 33001 --episodes 30 --out outputs/fixed-confirm
+./am python -m ambench_jax_learn.audit --input outputs/fixed-select \
+  --reference outputs/fixed-confirm/results.json --require-success
+```
+
+### 对照颜色增强并核验完整终评录像
+
+复用上方 Bash 数组，去掉 `--color-jitter`。录像分辨率独立于策略输入。终评开始前固定录像参数，使用相同的权重和种子再做无录像对照。
+
+```bash
+./am --gpu 0 "${history[@]}" --steps 100 --out outputs/history-short
+./am eval --checkpoint outputs/history-short/latest.npz --size 64 --steps 128
+
+./am --gpu 0 "${history[@]}" --epochs 40 --save-every 7330 --log-every 500 --out outputs/history-dp
+./am python -m ambench_jax_learn.select --run outputs/history-dp --size 64 \
+  --require-eight --out outputs/history-select --final-video scene base ee --video-size 192
+./am python -m ambench_jax.playback --input outputs/history-select --gif
+
+policy=outputs/history-select/selected.npz
+./am eval --checkpoint "$policy" --size 64 --seed 33001 --episodes 30 --out outputs/history-no-video
+./am python -m ambench_jax_learn.audit --input outputs/history-select \
+  --reference outputs/history-no-video/results.json
+./am eval --checkpoint "$policy" --size 64 --seed 123001 --episodes 30 --out outputs/history-fresh
+./am eval --checkpoint "$policy" --size 64 --seed 123001 --episodes 30 \
+  --saturation --visual-randomization --out outputs/history-stress
+./am play --checkpoint "$policy" --size 64 --seed 123001
+```
+
+在浏览器打开 `outputs/history-select/index.html` 查看每次尝试。核验会逐帧解码三路视频，比较有无录像时的步数、成功、超时和物理指标。
+
+### 只用实测状态与图像的对照组
+
+同样使用示范终点辅助监督，省去历史指令和计时。用以下命令复现前一版实验。
 
 ```bash
 train=(train --policy dp --visual-plan --dataset outputs/rgb100 --train-episodes 80
@@ -123,7 +253,7 @@ train=(train --policy dp --visual-plan --dataset outputs/rgb100 --train-episodes
 ./am play --checkpoint outputs/plan16-select/selected.npz --size 64
 ```
 
-筛选程序先用 23001–23010 评估 8 份快照，保存选中模型的摘要，再用 33001–33030 做终评。直接查看 `outputs/plan16-select/results.json` 中的 `summary` 和逐轮记录。用 `--size 64` 匹配训练图像，避免默认的 384 像素渲染再缩放改变小物体的边缘。
+筛选和终评使用相同协议。用 `--size 64` 匹配训练图像，避免默认的 384 像素渲染再缩放改变小物体的边缘。
 
 用 `--execute` 可在评测、录制或 GUI 中覆盖每次执行的动作数。数值应在 1 和模型预测长度之间，省略时使用训练配置。以下对照保持权重不变，将重新规划间隔从 0.4 秒改为 0.6 秒。
 
@@ -135,18 +265,20 @@ done
 ./am play --checkpoint outputs/plan16-select/selected.npz --size 64 --execute 12
 ```
 
-[学习与数据手册](source/ambench_learn/ambench_jax_learn/README.md)包含 ACT、DP 的完整命令、恢复训练、筛选快照、LeRobot v3 合并和验证、UMI Zarr 转换、20 Hz v2.1 导出、π₀ 和 π₀.₅ 多任务训练与单任务微调、HTTP 与 WebSocket 推理。OpenPI 需要单独的 Docker 镜像、固定的 `ext/openpi`、基础权重和词表。只在需要该镜像时运行 `git submodule update --init ext/openpi`。主流程不需要初始化子模块。
+[学习与数据手册](source/ambench_learn/ambench_jax_learn/README.md)包含 ACT、DP 的完整命令、恢复训练、筛选快照、LeRobot v3 合并和验证、[中断录制恢复](source/ambench_learn/ambench_jax_learn/RECOVERY.md)、UMI Zarr 转换、20 Hz v2.1 导出、π₀ 和 π₀.₅ 多任务训练与单任务微调、HTTP 与 WebSocket 推理。OpenPI 需要单独的 Docker 镜像、固定的 `ext/openpi`、基础权重和词表。只在需要该镜像时运行 `git submodule update --init ext/openpi`。主流程不需要初始化子模块。
 
 外部模型服务建议只绑定回环地址。本机通过 SSH 转发，在容器中加 `--host-network`，使用 `--checkpoint http://127.0.0.1:8123` 或 `--openpi 127.0.0.1:18137`。服务负责高层推理，本地 MuJoCo 负责低层控制、物理和 GUI。历史 EE 示范的连杆状态需加 `--research-state`。新示范使用夹持中心，无需该选项。默认语言提示随任务变化，可用 `--prompt` 覆盖。
 
 ## 4. 本地交互与人工示范
+
+默认使用轻量几何。需要原始本体外形时按[原始本体网格](source/ambench/ambench_jax/assets/README.md#原始本体网格)从 Git 历史离线提取，在 `play`、`eval` 或 `record` 后加 `--robot-meshes outputs/scorpion-meshes`。外形会改变腕部观测。评测视觉策略时请记录是否启用网格。
 
 ```bash
 ./am play --task RotateValve-Am-OmniHexa-Abs-PID-Direct-v0
 ./am play --hold --seed 4201 --size 64 --out outputs/teleop
 ```
 
-第二条命令悬停等待接管，进入窗口按 M。按空格可暂停。带 `--out` 时每个成功回合保存一份 NPZ，包含控制前的实测状态、动作、低层残差、种子、配置和可选腕部 RGB。跳过和超时的回合不写示范。回放使用独立显示状态，不会重复写帧。打开已有记录时请换新目录或种子。
+第二条命令让机器人悬停，仿真计时继续。进入窗口可先按空格暂停，在实时画面的最新帧按 M 接管，再按空格继续。按钮任务 20 秒超时，按 R 重开。带 `--out` 时每个成功回合保存一份 NPZ，包含控制前的实测状态、动作、低层残差、种子、配置和可选腕部 RGB。跳过和超时的回合不写示范。回放使用独立显示状态，不会重复写帧。打开已有记录时请换新目录或种子。
 
 | 操作 | 快捷键 |
 | --- | --- |
@@ -166,6 +298,8 @@ X11 需有可用的 `DISPLAY` 和 `XAUTHORITY`。启动脚本只读映射显示�
 ```bash
 ./am matrix --steps 8
 ./am matrix --seed 42 --episodes 3 --out outputs/matrix
+./am python -m ambench_jax.matrix outputs/matrix/results.json --output outputs/matrix-merged.json \
+  --expect-count 318 --expect-families 12
 ./am eval --task PressButton-Am-FAHexa-BaseJoint-Abs-PID-Direct-v0 --tracking --out outputs/base
 ./am eval --task PressButton-Am-FAHexa-Abs-MPC-Direct-v0 --ik bounded --saturation
 ./am eval --servo outputs/servo-long/servo-10000.npz --seed 44001 --episodes 6 \
@@ -173,6 +307,7 @@ X11 需有可用的 `DISPLAY` 和 `XAUTHORITY`。启动脚本只读映射显示�
 ./am test -q
 ```
 
+- 合并工具可接收多份独立报告，保留每次试验和文件摘要，拒绝重复的任务与种子组合。提前截断时成功率留空。用 `--require-success` 在出现超时或截断时让命令返回非零状态。
 - 每个控制步默认两次 `mj_step`。调整 `--substeps` 保持控制频率不变。默认解析 IK 与理想分配允许超出实际旋翼能力。用 `--saturation` 限制推力，`--response-time` 和 `--acceleration-limit` 加入转速响应，`--wind X Y Z` 添加世界系力，单位 N。
 - `--tracking` 输出逐步 JSONL、统计和曲线。三路视频每 4 步采样一次，30 fps。`--steps` 提前截断仅用于调试，截断不计成功或任务超时。
 - 在容器内 `import ambench` 后调用 `gymnasium.make(task_id)`，读取 `obs["policy"]`。直接用 `ambench_jax.env.Environment` 时读取扁平字典。动作是绝对 8 维 EE 或 12 维 BaseJoint，四元数 WXYZ，夹爪 −1 闭合、+1 张开。奖励沿用零值。成功由 `terminated` 表示，超时由 `truncated` 表示。命名子任务有当步和曾达成记录。终局保留到显式重置。
@@ -180,21 +315,30 @@ X11 需有可用的 `DISPLAY` 和 `XAUTHORITY`。启动脚本只读映射显示�
 
 ## 6. 在数据盘上训练
 
-以下演示把代码同步到服务器独立目录。确认 Docker 存储也在数据盘，只用实际空闲且已授权的卡。服务器的历史实验目录不需要覆盖。
+以下命令在本机执行。两端需要 `rsync`，示例数据来自第 2 节的 `outputs/native100`。确认项目目录和 Docker 存储都在服务器数据盘，只用实际空闲且已授权的卡。服务器的历史实验目录不需要覆盖。
 
 ```bash
 root=/diff/dzp_is_sb/ambench-jax
 ssh tencent-231 "mkdir -p $root/outputs/tmp && df -h $root && docker info --format '{{.DockerRootDir}}'"
+ssh tencent-231 'nvidia-smi -i 6,7'
+```
+
+以下示例假定驱动正常且 6 号卡空闲。
+
+```bash
+root=/diff/dzp_is_sb/ambench-jax
 rsync -aR --exclude=__pycache__ am docker source pyproject.toml README.md RESULTS.md \
   "tencent-231:$root/"
 rsync -aR outputs/native100 "tencent-231:$root/"
 
-# 以下命令在服务器的上述目录执行
+ssh tencent-231 "cd $root && bash -se" <<'REMOTE'
 export TMPDIR="$PWD/outputs/tmp"
 nvidia-smi -i 6,7
+./am build
 ./am --gpu 6 build
 ./am --gpu 6 python -m ambench_jax_learn.trajectory --dataset outputs/native100 \
   --steps 20000 --out outputs/remote-long
+REMOTE
 ```
 
 有现成的 Crazyflow 镜像时可用 `./am --gpu 6 --image crazyflow:dani-yopo ...`。若宿主 NVML 用户库与已加载的内核模块版本不匹配，先用 `LD_PRELOAD="/usr/lib/x86_64-linux-gnu/libnvidia-ml.so.$(cat /sys/module/nvidia/version)" nvidia-smi -i 6,7` 核实。仅在已安装匹配版本库的 x86-64 主机上加 `--matched`，启动器按 GPU UUID 解析实际设备号。不同镜像的实测版本、额外依赖与命令见[实验记录](RESULTS.md)。
@@ -202,6 +346,7 @@ nvidia-smi -i 6,7
 在本机取回训练结果后即可在窗口里播放。
 
 ```bash
+root=/diff/dzp_is_sb/ambench-jax
 mkdir -p outputs/remote-long
 rsync -a "tencent-231:$root/outputs/remote-long/motion-20000.npz" outputs/remote-long/
 ./am play --motion outputs/remote-long/motion-20000.npz

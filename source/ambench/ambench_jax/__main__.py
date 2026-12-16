@@ -27,9 +27,13 @@ def make_player(args: argparse.Namespace) -> Player:
     elif args.motion:
         policy = PressMotion(args.motion, args.policy_seed, args.low_level)
     elif args.checkpoint:
-        from ambench_jax_learn import Policy
+        from ambench_jax_learn.policy import PairedPolicy, Policy
 
-        policy = Policy(args.checkpoint, args.policy_seed)
+        if args.ensemble_with:
+            policy = PairedPolicy(args.checkpoint, args.ensemble_with, args.policy_seed)
+        else:
+            policy = Policy(args.checkpoint, args.policy_seed)
+        policy.max_target_distance = args.max_target_distance
         if args.execute is not None:
             policy.cfg = replace(policy.cfg, execute=args.execute)
     elif args.openpi:
@@ -130,6 +134,10 @@ def main() -> None:
     modes.add_argument("--servo", type=Path)
     modes.add_argument("--motion", type=Path)
     modes.add_argument("--checkpoint", help="Local ACT/DP checkpoint or HTTP policy URL")
+    parser.add_argument("--ensemble-with", type=Path, help="Average plans with a second compatible local checkpoint")
+    parser.add_argument(
+        "--max-target-distance", type=float, help="Limit position setpoints from measured pose in metres"
+    )
     modes.add_argument("--openpi", help="OpenPI host:port")
     appearance = parser.add_mutually_exclusive_group()
     appearance.add_argument("--visual-randomization", action="store_true")
@@ -161,6 +169,12 @@ def main() -> None:
         parser.error("--detector requires a visual servo or goal-conditioned motion policy")
     if args.low_level and not args.motion:
         parser.error("--low-level requires a --motion checkpoint")
+    if args.ensemble_with and (not args.checkpoint or not Path(args.checkpoint).is_file()):
+        parser.error("--ensemble-with requires a local --checkpoint")
+    if args.max_target_distance is not None and (
+        not args.checkpoint or not np.isfinite(args.max_target_distance) or args.max_target_distance <= 0
+    ):
+        parser.error("--max-target-distance requires a positive finite distance and --checkpoint")
     if args.execute is not None and (not (args.checkpoint or args.openpi) or args.execute < 1):
         parser.error("--execute requires a positive step count and --checkpoint or --openpi")
     if not 1 <= args.size <= 1280:
@@ -225,6 +239,8 @@ def main() -> None:
         checkpoint = args.servo or args.motion or args.checkpoint
         if checkpoint and Path(checkpoint).is_file():
             summary["sha256"] = hashlib.sha256(Path(checkpoint).read_bytes()).hexdigest()
+        if args.ensemble_with:
+            summary["ensemble_sha256"] = hashlib.sha256(args.ensemble_with.read_bytes()).hexdigest()
         if args.detector:
             summary["detector_sha256"] = hashlib.sha256(args.detector.read_bytes()).hexdigest()
         if args.low_level:

@@ -12,6 +12,12 @@ options=()
 while (( $# )); do
     case "$1" in
         --gpu) gpu=$2; device=cuda; shift 2 ;;
+        --deterministic)
+            # Disable per-host GPU algorithm benchmarking and select only
+            # deterministic implementations in the pinned JAX image.
+            options+=(-e PYTHONHASHSEED=0 -e CUBLAS_WORKSPACE_CONFIG=:4096:8
+                -e "XLA_FLAGS=--xla_gpu_deterministic_ops=true --xla_gpu_exclude_nondeterministic_ops=true --xla_gpu_autotune_level=0")
+            shift ;;
         --matched) driver=matched; shift ;;
         --image) image=$2; shift 2 ;;
         --dataset-mount) dataset=$(realpath -e "$2"); shift 2 ;;

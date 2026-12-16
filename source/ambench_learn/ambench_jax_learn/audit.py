@@ -135,6 +135,10 @@ def _compare(reference: dict, result: dict) -> None:
         config = reference["config"]
         if config["task"] != protocol["task_id"]:
             raise ValueError("Expected a reference for the same task")
+        if config.get("ensemble_with") or "ensemble_sha256" in reference["summary"]:
+            raise ValueError("A paired policy cannot verify a single selected checkpoint")
+        if config.get("max_target_distance") is not None:
+            raise ValueError("Reference target distance limit differs from the selection protocol")
         if config.get("execute") not in (None, result["selected"]["config"].get("execute")):
             raise ValueError("Reference execution length differs from the selected policy")
         defaults = dict(

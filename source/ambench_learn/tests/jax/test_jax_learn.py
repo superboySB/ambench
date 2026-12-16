@@ -4,8 +4,10 @@ import io
 import json
 import sys
 import threading
+from collections import deque
 from http.server import HTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 
 import jax
 import msgpack
@@ -13,6 +15,7 @@ import numpy as np
 import pytest
 from ambench_jax_learn import OpenPIPolicy, Policy
 from ambench_jax_learn.data import CAMERA, Windows, absolute, episodes, interpolate, relative
+from ambench_jax_learn.policy import PairedPolicy
 from ambench_jax_learn.protocol import make_handler
 from ambench_jax_learn.serve import Backend
 from ambench_jax_learn.train import jitter_rgb, main, normalize
@@ -129,6 +132,54 @@ def test_jitter_preserves_temporal_alignment() -> None:
     assert not np.array_equal(changed, jitter_rgb(views, jax.random.key(43)))
 
 
+def test_pair_blends_world_commands_on_the_short_arc(monkeypatch: pytest.MonkeyPatch) -> None:
+    plans = np.zeros((2, 2, 12), dtype=np.float32)
+    plans[0, :, 3] = 1
+    plans[1, 0, 3] = -1
+    plans[1, 1, 4] = 1
+    plans[1, :, [0, 7, 11]] = 0.5
+    seen = []
+
+    def load(self, checkpoint, seed):
+        self.cfg = str(checkpoint).split("-")[0]
+        self.plan = plans[int(str(checkpoint)[-1])]
+
+    def chunk(self, obs, images, seed):
+        seen.append((id(obs), id(images), seed))
+        return self.plan
+
+    monkeypatch.setattr(Policy, "__init__", load)
+    monkeypatch.setattr(Policy, "chunk", chunk)
+    with pytest.raises(ValueError, match="identical"):
+        PairedPolicy("dp-0", "act-1")
+    model = PairedPolicy("dp-0", "dp-1")
+    blended = model.chunk(np.empty(0), np.empty(0), 117)
+    assert seen[0] == seen[1]
+    np.testing.assert_allclose(blended[:, [0, 7, 11]], 0.25)
+    np.testing.assert_allclose(blended[0, 3:7], [1, 0, 0, 0])
+    np.testing.assert_allclose(blended[1, 3:7], [2**-0.5, 2**-0.5, 0, 0])
+    assert plans[1, 0, 3] == -1
+
+
+@pytest.mark.parametrize("dim", [8, 12])
+def test_target_distance_limit_applies_between_queries(dim: int) -> None:
+    policy = Policy.__new__(Policy)
+    policy.cfg = SimpleNamespace(stride=6)
+    policy.tick = 1
+    policy.max_target_distance = 0.125
+    state = np.zeros(dim, np.float32)
+    state[3] = 1
+    target = state.copy()
+    target[:3] = [0.3, 0, 0.4]
+    target[-1] = -1
+    policy.pending = deque([target, target])
+    limited = policy.act(state)
+    np.testing.assert_allclose(limited[:3], [0.075, 0, 0.1])
+    np.testing.assert_array_equal(limited[3:], target[3:])
+    np.testing.assert_array_equal(policy.previous, limited)
+    np.testing.assert_array_equal(policy.act(target), target)
+
+
 def test_lerobot_parquet(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import pyarrow as pa
     import pyarrow.parquet as pq
@@ -243,6 +294,9 @@ def test_train_reload_and_replan(
     main()
     model = Policy(out / "latest.npz")
     np.testing.assert_allclose(run(), result, atol=1e-6)
+    if history:
+        model = PairedPolicy(out / "latest.npz", out / "latest.npz")
+        np.testing.assert_allclose(run(), result, atol=1e-6)
     backend = Backend(out / "latest.npz")
     with HTTPServer(("127.0.0.1", 0), make_handler(backend)) as server:
         worker = threading.Thread(target=server.serve_forever)

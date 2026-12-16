@@ -20,6 +20,8 @@ from .protocol import RemotePolicyClient
 class Policy:
     """Deploy a high-level policy on pre-action state and optional EE RGB."""
 
+    max_target_distance: float | None = None
+
     def __init__(self, checkpoint: str | Path, seed: int = 42) -> None:
         self.remote = None
         if str(checkpoint).startswith("http://"):
@@ -109,9 +111,41 @@ class Policy:
                 else:
                     plan = interpolate(actions, cfg.stride)[: cfg.execute * cfg.stride]
                 self.pending.extend(plan)
-        self.previous = self.pending.popleft()
+        command = self.pending.popleft()
+        if self.max_target_distance is not None:
+            if not np.isfinite(self.max_target_distance) or self.max_target_distance <= 0:
+                raise ValueError("Target distance must be positive and finite")
+            # Bound the position setpoint at every native tick. Use the
+            # command actually sent as the anchor for the next chunk.
+            delta = command[:3] - state[:3]
+            distance = np.linalg.norm(delta)
+            if distance > self.max_target_distance:
+                command = command.copy()
+                command[:3] = state[:3] + delta * (self.max_target_distance / distance)
+        self.previous = command
         self.tick += 1
         return self.previous.copy()
+
+
+class PairedPolicy(Policy):
+    """Average two compatible plans before interpolation, sharing one executed history."""
+
+    def __init__(self, checkpoint: str | Path, other: str | Path, seed: int = 42) -> None:
+        super().__init__(checkpoint, seed)
+        self.other = Policy(other, seed)
+        if self.cfg != self.other.cfg:
+            raise ValueError("Paired policies require identical model and timing configurations")
+
+    def chunk(self, obs: np.ndarray, images: np.ndarray, seed: int) -> np.ndarray:
+        first = super().chunk(obs, images, seed)
+        second = self.other.chunk(obs, images, seed)
+        # Average decoded world commands, never normalized predictions. The
+        # midpoint of the short arc is the normalized same-hemisphere sum.
+        one, two = first[:, 3:7], second[:, 3:7]
+        two = np.where(np.sum(one * two, axis=1, keepdims=True) < 0, -two, two)
+        mean = (first + second) * 0.5
+        mean[:, 3:7] = (one + two) / np.linalg.norm(one + two, axis=1, keepdims=True)
+        return mean
 
 
 class OpenPIPolicy:

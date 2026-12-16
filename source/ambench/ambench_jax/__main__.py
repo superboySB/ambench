@@ -133,7 +133,9 @@ def main() -> None:
     modes.add_argument("--hold", action="store_true", help="Hold the initial pose with open fingers")
     modes.add_argument("--servo", type=Path)
     modes.add_argument("--motion", type=Path)
-    modes.add_argument("--pretrained", action="store_true", help="Use the verified compact INTACT PressButton bundle")
+    modes.add_argument(
+        "--pretrained", action="store_true", help="Use the high-accuracy INTACT UAQuad PressButton bundle"
+    )
     modes.add_argument("--checkpoint", help="Local ACT/DP checkpoint or HTTP policy URL")
     parser.add_argument("--ensemble-with", type=Path, help="Average plans with a second compatible local checkpoint")
     parser.add_argument(

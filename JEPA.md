@@ -1,6 +1,6 @@
 # UAQuad PressButton 的 JEPA 上层策略
 
-本页记录旧版 `press-jepa-v2`。当前 `--pretrained` 入口见[轻量 INTACT](INTACT.md)。要复现下文的 JEPA-ACT，先取回旧版权重。
+本页记录旧版 `press-jepa-v2`。当前 `--pretrained` 入口见[高精度 INTACT-JEPA](INTACT.md)。要复现下文的 JEPA-ACT，先取回旧版权重。
 
 ```bash
 bundle=outputs/pretrained/press-jepa-v2

@@ -1,15 +1,44 @@
 # AM-Bench · JAX 训练与 MuJoCo 评测
 
-`jax` 基于 AM-Bench `research@ca6fdc2`。在 Linux 上用 Docker 管理依赖，用 JAX、Flax、Optax 训练，用原生 MuJoCo 进行接触仿真、评测、录制和交互。主流程只需本仓库和 Docker。无需在宿主安装 Python 环境、仿真 SDK 或下载训练数据。
+空中机械臂怎样找到按钮、飞到墙前并完成按压？这里用 **INTACT-JEPA 高精度策略**规划航点，BPTT 伺服跟踪航点，MuJoCo 模拟旋翼、机械臂和实际接触。模型通过腕部相机估计按钮位置。高层只有 **688 个推理参数**，加上检测器与低层共 **3,895 个**。
 
-**验证范围**　12 个任务族、5 种本体、106 个注册 ID。默认脚本专家在种子 42–44 合计成功 **318/318**。学习策略单独计分。
+[运行预训练策略](#取回和使用预训练权重) · [参数与成绩](#三种高层策略的配对评测) · [分层架构](#从相机到执行器) · [训练与复核](INTACT.md) · [任务展示](#更多任务展示) · [完整实验记录](RESULTS.md)
 
-**直接运行训练好的按钮策略**　完成第 1 节后，已有权重可用 `./am play --pretrained`。默认采用 **60 个推理参数**的 INTACT 高层模型，沿用原像素分类器和 BPTT 低层伺服。新工作区请先按下方说明取回权重。[轻量 INTACT](INTACT.md) 提供参数明细、短训、长训和选模命令。[旧版 JEPA-ACT](JEPA.md) 仍可独立运行。
+![高精度 JEPA 在扰动条件下按下按钮，外视、腕部图像和接触特写同步播放](docs/media/press.svg)
+
+**MuJoCo 实录**　种子 324002，开启视觉随机化、推力限幅、阻力和 2 mm 观测噪声。中间是检测器实际接收的腕图，左右两路仅用于展示。仿真用时 8.62 秒，柱塞移动 4.01 mm，达到 4 mm 成功阈值。按 2 倍速回放。支持 SVG 动画的浏览器可直接观看，开启减少动态效果时显示按压终帧。
+
+## 三种高层策略的配对评测
+
+同一 UAQuad 按钮任务，固定检测器、相机标定、BPTT 低层和成功判据。三种高层各训练 20,000 步，同一批 30 个留出场景各跑默认和扰动两种条件，共 180 个回合。
+
+| 高层策略 | 高层训练参数 | 高层推理参数 | 全链路推理参数 | 成功次数 | 跟踪 RMSE | 平均控制步数 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **INTACT-JEPA 高精度** | **824** | **688** | **3,895** | **60/60** | **10.08 mm** | **997.3** |
+| ACT | 57,188 | 39,108 | 42,315 | 60/60 | 20.31 mm | 1,125.5 |
+| Diffusion Policy（DP） | 289,700 | 289,700 | 292,907 | 60/60 | 20.42 mm | 1,139.7 |
+
+**三种策略成功次数相同，JEPA 在每个配对回合的跟踪误差都更低。** 高精度 JEPA 相比 ACT 和 DP 分别减少 **98.24% 和 99.76%** 的高层推理参数，平均跟踪误差分别降低 **50.34% 和 50.62%**。全链路计入共享的 81 参数检测器和 3,126 参数伺服。跟踪误差衡量末端位置与执行指令的距离，按回合计算 RMSE 后等权平均。[统计口径与复核命令](INTACT.md#复核三种高层的参数和成绩)
+
+![种子 324002 的三种上层轨迹和指令跟踪误差，同步时间游标](docs/media/tracking.svg)
+
+上图对照同一扰动场景中的三条轨迹。左列是末端在世界坐标 XZ 平面的轨迹，右列是三维指令跟踪误差。曲线从 120 Hz 的记录中按 30 Hz 抽样，统计使用全部控制步。圆点按相同的仿真时钟移动，按压成功后停在终点。每行数字为该回合的 RMSE 和耗时。[直接查看回放](docs/media/press.svg) · [单独查看轨迹](docs/media/tracking.svg)
+
+## 从相机到执行器
+
+![分层架构图，视觉定位输出目标位移，高层生成四帧动作块，低层伺服输出速度和加速度残差，夹爪单独送入控制器](docs/media/architecture.svg)
+
+1. **视觉定位**　检测器从 192×192 腕图分割按钮。结合末端位姿、相机标定与多帧视线，得到相对起点的三维目标位移。
+2. **高层规划**　将末端相对位置和夹爪宽度组成状态，将视觉位移和闭合宽度组成目标。用共享编码器将二者映射到同一空间，取编码之差作为意图，结合上一动作和时钟生成 4 个航点。每 2 个轨迹点重算一次，末段平滑收敛到视觉估计位置。
+3. **低层控制**　伺服网络根据航点误差、实际跟踪误差与上一速度输出三维速度和加速度残差。速度积分得到位置指令，夹爪指令直接传递。逆运动学、旋翼分配和关节控制驱动 MuJoCo，产生下一次观测。
+
+当前 `--pretrained` 只提供高精度 JEPA，适用于 `PressButton-Am-UAQuad-Abs-PID-Direct-v0`。这一版基于 AM-Bench `research@ca6fdc2`，在 Linux 用 Docker 管理 JAX、Flax、Optax 和原生 MuJoCo。基准覆盖 12 个任务族、5 种本体、106 个注册 ID。脚本专家在种子 42–44 共成功 318/318，学习策略单独计分。
+
+<details>
+<summary>其他任务和通用图像策略的历史结果</summary>
 
 | UAQuad 任务和策略 | 成功次数 | 条件 |
 | --- | ---: | --- |
-| 按钮 · **INTACT 默认版与低误差版** | **各 60/60** | 独立种子 324001–324030，默认与扰动各 30 次。高层 60 / 688 个推理参数，平均跟踪 RMSE 分别为 13.63 / 10.08 mm。同批 ACT 为 20.31 mm，JEPA-ACT 为 15.40 mm。 |
-| 按钮 · JEPA-ACT v2 | **60/60** | 独立种子 254001–254030，默认与扰动各 30 次。平均跟踪误差 15.49 mm，旧 ACT 和 DP 同批也为 60/60，误差分别为 19.30 和 20.29 mm。 |
 | 按钮 · JAX 图像 DP，新示范 | **30/30、28/30** | 两次独立的默认 GPU 长训，终评种子 33001–33030。首轮达到历史成功次数，另测 133001–133030 为 28/30。 |
 | 按钮 · 同一训练配置加 `--deterministic` | **30/30、30/30** | 两次 40 轮长训的 8 份检查点逐字节相同。第 14,660 步在 33001–33030 终评，另测 183001–183030 为 27/30。 |
 | 按钮 · JAX 图像 DP，原始示范 | 28/30 | 原始网格、近似历史配色，另测 143001–143030 为 29/30。 |
@@ -18,6 +47,8 @@
 | 擦窗 · JAX ACT，原始示范 | 0/30 | 与历史结果一致，尚未学会擦窗。 |
 
 同一批种子的成功次数不能代表所有场景或所有策略。历史示范重训、独立新种子和失败记录见[实验记录与限制](RESULTS.md)。
+
+</details>
 
 首次使用先完成第 1 节。第 2 节介绍高低层联合推理与原 ACT、DP 对照。第 3 节提供通用图像 DP 的采集、短训、长训、选模、终评和 GUI 命令。
 
@@ -49,31 +80,33 @@ nvidia-smi
 
 ### 取回和使用预训练权重
 
-权重单独存放在服务器数据盘。已有 `outputs/pretrained/press-intact-v1` 可跳过同步。新工作区需要对该服务器有读取权限。无服务器访问权限也可按第 2 节和 [INTACT 训练说明](INTACT.md) 从头训练，并通过 `--motion`、`--detector`、`--low-level` 指定自己的权重。
+权重单独存放在服务器数据盘。已有 `outputs/pretrained/press-intact-v2` 可跳过同步。新工作区需要对该服务器有读取权限。无服务器访问权限也可按第 2 节和 [INTACT 训练说明](INTACT.md) 从头训练，并通过 `--motion`、`--detector`、`--low-level` 指定自己的权重。
 
 ```bash
-bundle=outputs/pretrained/press-intact-v1
+bundle=outputs/pretrained/press-intact-v2
 mkdir -p "$bundle"
 rsync -a "tencent-231:/diff/dzp_is_sb/ambench-jax/$bundle/" "$bundle/"
-manifest="$PWD/source/ambench/ambench_jax/press-intact-v1.sha256"
+manifest="$PWD/source/ambench/ambench_jax/press-intact-v2.sha256"
 (cd "$bundle" && sha256sum -c "$manifest")
 ./am eval --pretrained --seed 324001 --episodes 3 --out outputs/intact-quick
 ./am play --pretrained --seed 324001
 ```
 
-启动时核对 [SHA-256 清单](source/ambench/ambench_jax/press-intact-v1.sha256)中部署所需的三份文件。`motion.npz` 是默认的 60 参数高层，`detector.npz` 和 `servo.npz` 与旧版相同。另附 `accuracy.npz` 供优先降低跟踪误差时使用，以及 `raw.npz` 供移除末段视觉修正做对照。两份正式模型都依赖标定腕图和末段视觉修正，适用范围仅为 UAQuad 按钮任务。
+`--pretrained` 启动时核对[三份权重的 SHA-256](source/ambench/ambench_jax/press-intact-v2.sha256)。`motion.npz` 为高精度高层，`detector.npz` 和 `servo.npz` 为三种策略共用的检测器和伺服。窗口内空格暂停，方向键逐帧，C 切换镜头，M 接管，R 重置，Esc 退出。
 
-窗口中按空格暂停，左右键逐帧，C 切换镜头，M 接管，R 重置，Esc 退出。下面第一条命令启动 688 参数的低误差版。其余命令用默认版复测扰动条件和导出三机位回放。
+复现开头的扰动场景并录制内置外视、基座和腕部三机位。README 的外视与接触特写另用了展示相机，未参与推理。
 
 ```bash
-./am play --motion "$bundle/accuracy.npz" --detector "$bundle/detector.npz" --low-level "$bundle/servo.npz"
-./am eval --pretrained --seed 324001 --episodes 30 --visual-randomization \
-  --saturation --drag --observation-noise 0.002 --out outputs/intact-stress
-./am eval --pretrained --seed 324001 --video ee base scene --size 192 --out outputs/intact/release-video
-./am python -m ambench_jax.playback --input outputs/intact/release-video --gif
+stress=(--visual-randomization --saturation --drag --observation-noise 0.002)
+./am play --pretrained --seed 324002 "${stress[@]}"
+./am eval --pretrained --seed 324002 "${stress[@]}" --video scene base ee \
+  --video-size 384 --tracking --out outputs/press-demo-video
+./am python -m ambench_jax.playback --input outputs/press-demo-video --gif
 ```
 
 ## 2. 最小完整实验
+
+高精度策略的[采集、短训与长训](INTACT.md#采集短训与长训)使用 `./am intact-train`。下面保留 ACT 和 DP 基线及共用的检测器与伺服训练方式。
 
 下面从空目录采集新轨迹并训练一个目标条件扩散策略。采集在 CPU 上运行，训练命令使用 GPU 0，可按需删除 `--gpu 0` 使用 CPU。两次训练独立初始化，避免短训的学习率计划影响长训。模型以完整轨迹划分，前 80 条训练，最后 20 条验证。训练结束检查日志里的 `validation_loss` 和实际步数。
 
@@ -322,6 +355,20 @@ done
 X11 需有可用的 `DISPLAY` 和 `XAUTHORITY`。启动脚本只读映射显示套接字和授权文件。手柄通过 `./am --gamepad /dev/input/by-id/<手柄的-event-joystick> play --hold` 单独传入可读事件设备，按 M 激活。左摇杆平移，RT/LT 升降，LB/RB 滚转，右摇杆俯仰与偏航，A 控制夹爪。六轴居中设备可在 `play` 后加 `--raw-axes`。设备需能被 GLFW 识别。已测模拟输入，实体设备尚待验证。
 
 ## 5. 任务、控制与诊断
+
+### 更多任务展示
+
+![脚本专家的旋转阀门、向上扳杆和投球入筐回放](docs/media/tasks.svg)
+
+三个片段均为 **UAQuad 脚本专家**在种子 42 上的真实 MuJoCo 轨迹。按操作片段进度对齐，三个任务的完整用时依次为 15.83、19.42 和 6.35 秒。脚本专家可读取任务状态，这些回合独立于上方的视觉策略评测。
+
+```bash
+./am play --task RotateValve-Am-UAQuad-Abs-PID-Direct-v0 --seed 42
+./am play --task PullLever-Am-UAQuad-Abs-PID-Direct-v0 --seed 42
+./am play --task TossBall-Am-UAQuad-Abs-PID-Direct-v0 --seed 42
+```
+
+### 任务定义与诊断
 
 [任务说明](source/ambench/ambench_jax/tasks/README.md)逐项列出场景、判据、时间上限和已知失败。[本体与控制器](source/ambench/ambench_jax/assets/README.md)给出质量、坐标、URDF 来源、逆运动学、推力分配、PID、L1、MPC 与近似。支持 EE、UAQuad、UAHexa、FAHexa、OmniHexa。默认脚本能读取目标状态，不能用其成功率替代学习策略结果。
 

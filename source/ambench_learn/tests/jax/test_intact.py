@@ -89,8 +89,9 @@ def test_gaussian_nll_and_log_std_limits(initialized: tuple) -> None:
 def test_real_tensor_budget_and_direct_cost(initialized: tuple) -> None:
     model, variables, inputs = initialized
     weights = deployment(variables["params"], model.cfg)
-    assert sum(v.size for v in jax.tree.leaves(variables)) == model.cfg.training_params == 292
-    assert sum(v.size for v in weights.values()) == model.cfg.inference_params == 226
+    assert model.cfg == IntactConfig(latent=4, hidden=12, depth=3, horizon=4, replan=2)
+    assert sum(v.size for v in jax.tree.leaves(variables)) == model.cfg.training_params == 824
+    assert sum(v.size for v in weights.values()) == model.cfg.inference_params == 688
     direct = jax.eval_shape(model.init, jax.random.key(3), *inputs[:4])
     assert weights.keys() == flatten_dict({"w": direct["params"]}, sep="/").keys()
     direct_mean = model.apply(variables, *inputs, method=model.both)[1][0]
@@ -108,6 +109,8 @@ def test_real_tensor_budget_and_direct_cost(initialized: tuple) -> None:
     ("cfg", "training", "inference"),
     [
         (IntactConfig(latent=1, hidden=3, depth=1, horizon=3, replan=1), 79, 49),
+        (IntactConfig(latent=1, hidden=4, depth=1, horizon=3, replan=1), 94, 60),
+        (IntactConfig(latent=2, hidden=6), 292, 226),
         (IntactConfig(latent=5, hidden=130, horizon=20), 39_108, 38_154),
     ],
 )
@@ -173,10 +176,21 @@ def test_one_training_run(trained: Path) -> None:
         assert last["duration"] == 80 and last["step"] == 2
         np.testing.assert_allclose(last["center"], data["state"][0].mean(0))
         np.testing.assert_allclose(last["std"], data["state"][0].std(0).clip(min=0.01))
-        assert last["training_params"] == 94
-        assert sum(last[k].size for k in last.files if k.startswith("w/")) == 60
+        assert IntactConfig(**json.loads(last["config"].item())) == IntactConfig()
+        assert last["training_params"] == 824
+        assert sum(last[k].size for k in last.files if k.startswith("w/")) == last["inference_params"] == 688
         for key in ("w/encoder/kernel", "w/actor/mean/kernel"):
             assert not np.array_equal(first[key], last[key])
+
+
+def test_legacy_checkpoint_without_depth(trained: Path, tmp_path: Path) -> None:
+    with np.load(trained) as snapshot:
+        fields = dict(snapshot)
+    config = json.loads(fields["config"].item())
+    assert config.pop("depth") == 3
+    path = tmp_path / "legacy.npz"
+    np.savez(path, **(fields | {"config": json.dumps(config)}))
+    assert IntactMotion(path).config == IntactConfig()
 
 
 @pytest.mark.parametrize("index", [7, FRAMES - 3])
@@ -242,7 +256,7 @@ def test_corrupt_checkpoint(trained: Path, tmp_path: Path, damage: str) -> None:
     elif damage == "nan":
         fields[key][0, 0] = np.nan
     elif damage == "shape":
-        fields[key] = fields[key].T
+        fields[key] = fields[key].reshape(-1)
     elif damage == "dtype":
         fields[key] = fields[key].astype(np.float64)
     elif damage == "fractional":

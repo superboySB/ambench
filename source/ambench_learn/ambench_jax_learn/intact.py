@@ -21,8 +21,8 @@ ACT_LIMIT = 39_108
 
 @dataclass(frozen=True)
 class IntactConfig:
-    latent: int = 2
-    hidden: int = 6
+    latent: int = 4
+    hidden: int = 12
     horizon: int = 4
     replan: int = 2
     depth: int = 3

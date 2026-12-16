@@ -1,0 +1,92 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1240 790" width="1240" height="790" role="img" aria-labelledby="title desc">
+  <title id="title">UAQuad 按钮任务的分层控制与训练支路</title>
+  <desc id="desc">腕图与末端位姿用于目标定位。INTACT 读取状态、视觉目标、动作历史和相位，生成四个航点。BPTT 伺服跟踪航点，夹爪命令直接送给控制器。MuJoCo 更新状态和腕图。方差头与动力学预测器仅在训练时使用。</desc>
+  <defs>
+    <marker id="tip" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path fill="#526783" d="M0 0 10 5 0 10Z"/></marker>
+    <marker id="feedback" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path fill="#057b71" d="M0 0 10 5 0 10Z"/></marker>
+    <style>
+      text {font-family:Inter,"Segoe UI","PingFang SC","Microsoft YaHei","Noto Sans CJK SC",sans-serif; fill:#142940; font-size:21px}
+      .top {font-size:31px;font-weight:700}
+      .label {font-weight:700;font-size:24px}
+      .meta {font-size:19px;fill:#506479}
+      .number {font-family:"SFMono-Regular",Consolas,monospace;font-size:19px;font-weight:bold}
+      .blue {fill:#2659ac}
+      .teal {fill:#006e62}
+      .purple {fill:#6b47ad}
+      .flow {fill:none;stroke:#526783;stroke-width:2.6;marker-end:url(#tip)}
+      .card {fill:#fff;stroke:#cdd9e2;stroke-width:1.6}
+    </style>
+  </defs>
+  <rect width="1240" height="790" rx="22" fill="#f3f7fa"/>
+  <text x="36" y="54" class="top">从腕部图像到旋翼与夹爪</text>
+  <text x="1200" y="52" text-anchor="end" class="meta">UAQuad　/　PressButton　·　部署共 3,895 个参数</text>
+
+  <g transform="translate(32 84)">
+    <rect width="327" height="365" rx="14" class="card"/>
+    <rect x="1" y="1" width="325" height="65" rx="13" fill="#e4eeff"/>
+    <text x="20" y="42" class="label blue">01　视觉定位</text>
+    <text x="305" y="41" text-anchor="end" class="number blue">10 Hz</text>
+    <text x="20" y="106">腕部 RGB　192 × 192</text>
+    <text x="20" y="142">末端位姿与相机标定</text>
+    <path d="M20 166H304" stroke="#dce5ed" stroke-width="2"/>
+    <text x="20" y="205" class="label">像素分类器</text>
+    <text x="305" y="204" text-anchor="end" class="meta">81 参数</text>
+    <text x="20" y="240">掩码 → 质心与半径</text>
+    <text x="20" y="274">多帧视线拟合、目标滤波</text>
+    <rect x="15" y="297" width="297" height="51" rx="9" fill="#eef4ff"/>
+    <text x="164" y="330" text-anchor="middle" class="blue">视觉目标位移　3 维</text>
+  </g>
+
+  <g transform="translate(403 84)">
+    <rect width="435" height="365" rx="14" class="card"/>
+    <rect x="1" y="1" width="433" height="65" rx="13" fill="#d5f4e9"/>
+    <text x="20" y="42" class="label teal">02　高层 JEPA</text>
+    <text x="415" y="41" text-anchor="end" class="number teal">≈ 3.40 Hz</text>
+    <text x="20" y="106">状态 4 维　·　目标 4 维</text>
+    <text x="20" y="142">上一动作 4 维　·　相位与前瞻 2 维</text>
+    <path d="M20 166H415" stroke="#dce5ed" stroke-width="2"/>
+    <text x="20" y="205" class="label">INTACT 共享动作头</text>
+    <text x="415" y="204" text-anchor="end" class="meta">688 参数</text>
+    <text x="20" y="240">意图 = 目标编码 − 当前编码</text>
+    <text x="20" y="274">预测 4 帧，每 2 帧重规划</text>
+    <rect x="15" y="297" width="405" height="51" rx="9" fill="#e4f8f1"/>
+    <text x="217" y="330" text-anchor="middle" class="teal">4 × [进度，Y 偏移，Z 偏移，夹爪]</text>
+  </g>
+
+  <g transform="translate(882 84)">
+    <rect width="326" height="365" rx="14" class="card"/>
+    <rect x="1" y="1" width="324" height="65" rx="13" fill="#eee7fc"/>
+    <text x="20" y="42" class="label purple">03　低层伺服</text>
+    <text x="306" y="41" text-anchor="end" class="number purple">10 Hz</text>
+    <text x="20" y="106">航点误差、跟踪误差</text>
+    <text x="20" y="142">和上一速度，各 3 维</text>
+    <path d="M20 166H306" stroke="#dce5ed" stroke-width="2"/>
+    <text x="20" y="205" class="label">BPTT 伺服</text>
+    <text x="306" y="204" text-anchor="end" class="meta">3,126 参数</text>
+    <text x="20" y="240">MLP　9 → 48 → 48 → 6</text>
+    <text x="20" y="274">平滑速度，保留加速度残差</text>
+    <rect x="15" y="297" width="296" height="51" rx="9" fill="#f3effc"/>
+    <text x="163" y="330" text-anchor="middle" class="purple">速度 3 维 + 残差 3 维</text>
+  </g>
+  <path d="M360 406H374Q381 406 381 399V196Q381 189 388 189H400" class="flow"/>
+  <path d="M839 406H853Q860 406 860 399V196Q860 189 867 189H879" class="flow"/>
+  <path d="M1045 451V502" class="flow"/>
+  <path d="M620 451V502" class="flow"/>
+  <text x="638" y="484" class="meta">夹爪直通</text>
+  <text x="1060" y="484" class="meta">速度积分</text>
+  <rect x="403" y="506" width="805" height="104" rx="14" class="card"/>
+  <text x="424" y="546" class="label">120 Hz　末端命令</text>
+  <text x="424" y="583">位置 3 + 四元数 4 + 夹爪 1，另传加速度残差 3</text>
+  <path d="M402 558H363" class="flow"/>
+  <rect x="32" y="506" width="327" height="104" rx="14" fill="#152d43"/>
+  <text x="52" y="546" class="label" style="fill:#fff">240 Hz　MuJoCo</text>
+  <text x="52" y="583" style="fill:#d2e6f2">旋翼、机械臂与接触动力学</text>
+  <path d="M196 505V453" stroke="#057b71" fill="none" stroke-width="2.6" marker-end="url(#feedback)"/>
+  <text x="212" y="484" class="meta teal">新观测</text>
+  <rect x="32" y="643" width="1176" height="115" rx="14" fill="#fffaf1" stroke="#c59544" stroke-dasharray="7 5" stroke-width="1.7"/>
+  <text x="53" y="687" class="label" style="fill:#895113">仅训练使用</text>
+  <text x="53" y="724" style="fill:#895113">高层共 824 参数</text>
+  <path d="M272 665V737" stroke="#e0c797" stroke-width="2"/>
+  <text x="302" y="686">真实未来编码与目标编码分别构造意图，两条训练分支共享动作网络。</text>
+  <text x="302" y="725">额外训练对数标准差头（52 参数）和未来编码预测器（84 参数），部署时移除。</text>
+</svg>

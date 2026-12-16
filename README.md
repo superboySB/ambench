@@ -4,11 +4,12 @@
 
 **验证范围**　12 个任务族、5 种本体、106 个注册 ID。默认脚本专家在种子 42–44 合计成功 **318/318**。学习策略单独计分。
 
-**直接运行训练好的按钮策略**　完成第 1 节后，已有权重可用 `./am play --pretrained`。此入口使用 JEPA-ACT 规划航点，沿用原像素分类器和 BPTT 低层伺服。新工作区请先按下方说明取回权重。训练、消融及选模过程见 [JEPA 上层策略](JEPA.md)。
+**直接运行训练好的按钮策略**　完成第 1 节后，已有权重可用 `./am play --pretrained`。默认采用 **60 个推理参数**的 INTACT 高层模型，沿用原像素分类器和 BPTT 低层伺服。新工作区请先按下方说明取回权重。[轻量 INTACT](INTACT.md) 提供参数明细、短训、长训和选模命令。[旧版 JEPA-ACT](JEPA.md) 仍可独立运行。
 
 | UAQuad 任务和策略 | 成功次数 | 条件 |
 | --- | ---: | --- |
-| 按钮 · **JEPA-ACT 发布版** | **60/60** | 独立种子 254001–254030，默认与扰动各 30 次。平均跟踪误差 15.49 mm，旧 ACT 和 DP 同批也为 60/60，误差分别为 19.30 和 20.29 mm。 |
+| 按钮 · **INTACT 默认版与低误差版** | **各 60/60** | 独立种子 324001–324030，默认与扰动各 30 次。高层 60 / 688 个推理参数，平均跟踪 RMSE 分别为 13.63 / 10.08 mm。同批 ACT 为 20.31 mm，JEPA-ACT 为 15.40 mm。 |
+| 按钮 · JEPA-ACT v2 | **60/60** | 独立种子 254001–254030，默认与扰动各 30 次。平均跟踪误差 15.49 mm，旧 ACT 和 DP 同批也为 60/60，误差分别为 19.30 和 20.29 mm。 |
 | 按钮 · JAX 图像 DP，新示范 | **30/30、28/30** | 两次独立的默认 GPU 长训，终评种子 33001–33030。首轮达到历史成功次数，另测 133001–133030 为 28/30。 |
 | 按钮 · 同一训练配置加 `--deterministic` | **30/30、30/30** | 两次 40 轮长训的 8 份检查点逐字节相同。第 14,660 步在 33001–33030 终评，另测 183001–183030 为 27/30。 |
 | 按钮 · JAX 图像 DP，原始示范 | 28/30 | 原始网格、近似历史配色，另测 143001–143030 为 29/30。 |
@@ -48,27 +49,28 @@ nvidia-smi
 
 ### 取回和使用预训练权重
 
-权重单独存放在服务器数据盘。已有 `outputs/pretrained/press-jepa-v2` 可跳过同步。新工作区需要对该服务器有读取权限。无服务器访问权限也可按第 2 节和 [JEPA 训练说明](JEPA.md) 从头训练，并通过 `--motion`、`--detector`、`--low-level` 指定自己的权重。
+权重单独存放在服务器数据盘。已有 `outputs/pretrained/press-intact-v1` 可跳过同步。新工作区需要对该服务器有读取权限。无服务器访问权限也可按第 2 节和 [INTACT 训练说明](INTACT.md) 从头训练，并通过 `--motion`、`--detector`、`--low-level` 指定自己的权重。
 
 ```bash
-bundle=outputs/pretrained/press-jepa-v2
+bundle=outputs/pretrained/press-intact-v1
 mkdir -p "$bundle"
 rsync -a "tencent-231:/diff/dzp_is_sb/ambench-jax/$bundle/" "$bundle/"
-manifest="$PWD/source/ambench/ambench_jax/press-jepa-v2.sha256"
+manifest="$PWD/source/ambench/ambench_jax/press-intact-v1.sha256"
 (cd "$bundle" && sha256sum -c "$manifest")
-./am eval --pretrained --seed 254001 --episodes 3 --out outputs/jepa-demo
-./am play --pretrained --seed 254001
+./am eval --pretrained --seed 324001 --episodes 3 --out outputs/intact-quick
+./am play --pretrained --seed 324001
 ```
 
-启动时核对 [SHA-256 清单](source/ambench/ambench_jax/press-jepa-v2.sha256)中部署所需的三份文件。`motion.npz` 为选中的 `transfer16` 高层模型，`detector.npz` 和 `servo.npz` 是保持不变的检测器与低层控制器。还提供选中模型的无约束版本 `raw.npz`、5,000 步表征预训练权重 `pretrain.npz` 和从头联合训练的对照 `hybrid16.npz`。末段约束只使用视觉估计的目标。
+启动时核对 [SHA-256 清单](source/ambench/ambench_jax/press-intact-v1.sha256)中部署所需的三份文件。`motion.npz` 是默认的 60 参数高层，`detector.npz` 和 `servo.npz` 与旧版相同。另附 `accuracy.npz` 供优先降低跟踪误差时使用，以及 `raw.npz` 供移除末段视觉修正做对照。两份正式模型都依赖标定腕图和末段视觉修正，适用范围仅为 UAQuad 按钮任务。
 
-窗口中按空格暂停，左右键逐帧，C 切换镜头，M 接管，R 重置，Esc 退出。要复测扰动条件或导出三机位回放，可执行下面的命令。
+窗口中按空格暂停，左右键逐帧，C 切换镜头，M 接管，R 重置，Esc 退出。下面第一条命令启动 688 参数的低误差版。其余命令用默认版复测扰动条件和导出三机位回放。
 
 ```bash
-./am eval --pretrained --seed 254001 --episodes 30 --visual-randomization \
-  --saturation --drag --observation-noise 0.002 --out outputs/jepa-stress
-./am eval --pretrained --seed 254001 --video ee base scene --size 192 --out outputs/jepa/release-video
-./am python -m ambench_jax.playback --input outputs/jepa/release-video --gif
+./am play --motion "$bundle/accuracy.npz" --detector "$bundle/detector.npz" --low-level "$bundle/servo.npz"
+./am eval --pretrained --seed 324001 --episodes 30 --visual-randomization \
+  --saturation --drag --observation-noise 0.002 --out outputs/intact-stress
+./am eval --pretrained --seed 324001 --video ee base scene --size 192 --out outputs/intact/release-video
+./am python -m ambench_jax.playback --input outputs/intact/release-video --gif
 ```
 
 ## 2. 最小完整实验

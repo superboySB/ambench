@@ -163,6 +163,19 @@ class JepaACT(nn.Module):
         self.transition(z, inputs[-1])
 
 
+def finish_chunk(result: np.ndarray, index: int, terminal_frames: int) -> np.ndarray:
+    """Constrain the end of a 64-frame path relative to the live visual estimate."""
+    if not np.isfinite(result).all():
+        raise FloatingPointError("Nonfinite motion plan")
+    if terminal_frames:
+        remaining = FRAMES - 1 - index - np.arange(len(result))
+        u = np.clip(1 - remaining / terminal_frames, 0, 1)
+        weight = (u**2 * (3 - 2 * u))[:, None]
+        result[:, :3] += weight * (np.array([1, 0, 0]) - result[:, :3])
+    result[:, -1] = result[:, -1].clip(-1, 1)
+    return result
+
+
 class JepaMotion:
     """Causal high-level policy. No target states, future frames or teacher actions."""
 
@@ -200,14 +213,4 @@ class JepaMotion:
         )
         batch = [x[None].astype(np.float32) for x in inputs]
         result = np.asarray(self.predict(self.weights, *batch)[0]) * self.scale + self.mean
-        if not np.isfinite(result).all():
-            raise FloatingPointError("Nonfinite JEPA plan")
-        if self.terminal_frames:
-            # The chord ends at the live visual estimate, with zero transverse
-            # displacement. Preserve the learned gripper and all earlier points.
-            remaining = FRAMES - 1 - index - np.arange(len(result))
-            u = np.clip(1 - remaining / self.terminal_frames, 0, 1)
-            weight = (u**2 * (3 - 2 * u))[:, None]
-            result[:, :3] += weight * (np.array([1, 0, 0]) - result[:, :3])
-        result[:, -1] = result[:, -1].clip(-1, 1)
-        return result
+        return finish_chunk(result, index, self.terminal_frames)

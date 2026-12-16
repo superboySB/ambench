@@ -31,7 +31,8 @@ if [[ $deterministic == true ]]; then
     flags="--xla_gpu_deterministic_ops=true --xla_gpu_exclude_nondeterministic_ops=true --xla_gpu_autotune_level=0"
     # The pinned XLA cannot tile the width-48 attention projection with
     # Triton auto-tuning disabled. Preserve other policies' existing flags.
-    if [[ ${1-} == jepa-train || ${3-} == ambench_jax_learn.jepa_train ]]; then
+    if [[ ${1-} == jepa-train || ${3-} == ambench_jax_learn.jepa_train ||
+          ${1-} == intact-train || ${3-} == ambench_jax_learn.intact_train ]]; then
         flags+=" --xla_gpu_enable_triton_gemm=false"
     fi
     options+=(-e PYTHONHASHSEED=0 -e CUBLAS_WORKSPACE_CONFIG=:4096:8 -e "XLA_FLAGS=$flags")
@@ -91,6 +92,7 @@ case "${1-}" in
     test) shift; set -- python -m pytest -p no:cacheprovider "$@" ;;
     train) shift; set -- python -m ambench_jax_learn.train "$@" ;;
     jepa-train) shift; set -- python -m ambench_jax_learn.jepa_train "$@" ;;
+    intact-train) shift; set -- python -m ambench_jax_learn.intact_train "$@" ;;
     servo-train) shift; set -- python -m ambench_jax.servo "$@" ;;
     *) set -- python -m ambench_jax "$@" ;;
 esac

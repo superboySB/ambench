@@ -4,8 +4,8 @@
 import hashlib
 from pathlib import Path
 
-BUNDLE = Path("outputs/pretrained/press-jepa-v2")
-CHECKSUMS = Path(__file__).with_name("press-jepa-v2.sha256")
+BUNDLE = Path("outputs/pretrained/press-intact-v1")
+CHECKSUMS = Path(__file__).with_name("press-intact-v1.sha256")
 
 
 def resolve(root: Path = BUNDLE, checksums: Path = CHECKSUMS) -> tuple[Path, Path, Path]:

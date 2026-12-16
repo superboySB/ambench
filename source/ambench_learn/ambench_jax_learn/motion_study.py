@@ -11,8 +11,10 @@ import argparse
 import hashlib
 import json
 from collections import defaultdict
+from collections.abc import Callable
 from pathlib import Path
 from statistics import fmean
+from zipfile import BadZipFile
 
 from ambench_jax.matrix import merge_reports
 
@@ -76,19 +78,33 @@ def rank(candidates: dict[str, list[Path]]) -> dict:
 
 def verify(study: Path, finals: list[Path], lock_sha256: str | None = None) -> dict:
     """Rebuild the ranking from source reports and check the independent evaluation."""
+    digest, rebuilt, final = _verify_reports(study, finals, lock_sha256, rank)
+    return {"task": _TASK, "lock_sha256": digest, "conditions": rebuilt["conditions"], **final}
+
+
+def _verify_reports(
+    study: Path,
+    finals: list[Path],
+    lock_sha256: str | None,
+    rank_fn: Callable[[dict[str, list[Path]]], dict],
+    *,
+    compact: bool = False,
+) -> tuple[str, dict, dict]:
+    """Recompute the chosen ranking before validating the final trials."""
     raw = (study / "locked.json").read_bytes()
     digest = hashlib.sha256(raw).hexdigest()
-    if lock_sha256 is not None and lock_sha256 != digest:
+    if (compact or lock_sha256 is not None) and lock_sha256 != digest:
         raise ValueError("Incorrect locked.json SHA-256")
     lock = json.loads(raw)
     original = {entry["name"]: [Path(report["path"]) for report in entry["reports"]] for entry in lock["candidates"]}
-    rebuilt = rank(original)
+    rebuilt = rank_fn(original)
+    label = "compact" if compact else "locked"
     if json.dumps(rebuilt, sort_keys=True) != json.dumps(lock, sort_keys=True):
-        raise ValueError("Selection reports or locked ranking changed")
+        raise ValueError(f"Selection reports or {label} ranking changed")
     selected = rebuilt["selected"]
     final, pairs = _candidate(selected["name"], finals)
     if final["hashes"] != selected["hashes"]:
-        raise ValueError("Final model hashes differ from the locked selection")
+        raise ValueError(f"Final model hashes differ from the {label} selection")
     if [json.loads(key) for key in sorted(pairs)] != rebuilt["conditions"]:
         raise ValueError("Final conditions differ from selection")
     development = {
@@ -98,7 +114,7 @@ def verify(study: Path, finals: list[Path], lock_sha256: str | None = None) -> d
     }
     if any(development.intersection(seeds) for seeds in pairs.values()):
         raise ValueError("Final and development seeds overlap")
-    return {"task": _TASK, "lock_sha256": digest, "conditions": rebuilt["conditions"], **final}
+    return digest, rebuilt, final
 
 
 def _condition(config: dict) -> str:
@@ -177,14 +193,25 @@ def _summary(rows: list[dict]) -> dict:
     )
 
 
-def main(argv: list[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
+def _run_cli(
+    argv: list[str] | None, description: str | None, rank_fn: Callable, verify_fn: Callable, *, compact: bool = False
+) -> None:
+    parser = argparse.ArgumentParser(description=description)
     commands = parser.add_subparsers(dest="command", required=True)
-    choose = commands.add_parser("rank", help="Lock a paired comparison of two or more motion checkpoints")
+    rank_help = "Lock a paired comparison of two or more motion checkpoints"
+    verify_help = "Check held-out reports against the locked winner"
+    digest_help = "Digest printed by rank, recorded independently"
+    errors = (ValueError, TypeError, OSError, KeyError, AttributeError)
+    if compact:
+        rank_help = "Lock a comparison of paired INTACT motions"
+        verify_help = "Check the locked winner on independent eval reports"
+        digest_help = "Digest printed by rank"
+        errors += (BadZipFile, EOFError)
+    choose = commands.add_parser("rank", help=rank_help)
     choose.add_argument("--candidate", action="append", required=True, metavar="NAME=DIR", help="Repeat for each batch")
-    check = commands.add_parser("verify", help="Check held-out reports against the locked winner")
+    check = commands.add_parser("verify", help=verify_help)
     check.add_argument("--study", type=Path, required=True, help="Directory containing locked.json")
-    check.add_argument("--lock-sha256", help="Digest printed by rank, recorded independently")
+    check.add_argument("--lock-sha256", required=compact, help=digest_help)
     check.add_argument("--final", type=Path, action="append", required=True, help="Repeat for each final directory")
     for command in (choose, check):
         command.add_argument("--out", type=Path, required=True, help="New output directory")
@@ -197,18 +224,26 @@ def main(argv: list[str] | None = None) -> None:
                 if not name.strip() or not path:
                     raise ValueError("Expected --candidate NAME=DIR")
                 candidates[name].append(Path(path))
-            report = rank(candidates)
+            report = rank_fn(candidates)
             filename = "locked.json"
         else:
-            report = verify(args.study, args.final, args.lock_sha256)
+            report = verify_fn(args.study, args.final, args.lock_sha256)
             filename = "results.json"
         args.out.mkdir(parents=True, exist_ok=False)
         write_json(args.out / filename, report)
         digest = report.get("lock_sha256") or checksum(args.out / filename)
         selected = report.get("selected", report)
-        print(json.dumps(dict(lock_sha256=digest, selected=selected["name"], summary=selected["summary"])))
-    except (ValueError, TypeError, OSError, KeyError, AttributeError) as exc:
+        message = dict(lock_sha256=digest, selected=selected["name"])
+        if compact:
+            message.update(deployment_params=selected["deployment_params"], training_params=selected["training_params"])
+        message["summary"] = selected["summary"]
+        print(json.dumps(message))
+    except errors as exc:
         parser.error(str(exc))
+
+
+def main(argv: list[str] | None = None) -> None:
+    _run_cli(argv, __doc__, rank, verify)
 
 
 if __name__ == "__main__":

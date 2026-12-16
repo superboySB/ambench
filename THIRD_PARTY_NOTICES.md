@@ -28,3 +28,8 @@ The JAX implementation of displacement prediction and the alignment losses in
 in [open_solved_jepa](https://github.com/vanwayplus/open_solved_jepa/tree/3a7036db025ad09b702d9ace633b92fe1ec4b553)
 (MIT, Copyright © 2026 Anonymous Authors). See [JEPA.md](JEPA.md) for the
 single-task adaptation. No upstream model files or pretrained weights are bundled.
+
+The compact JAX actor follows the shared intent-to-action formulation from
+[INTACT-JEPA](https://github.com/zju3dv/INTACT-JEPA/tree/f0907464299f29a19844fdcae835f8a47749e5d9).
+[INTACT.md](INTACT.md) describes the changes to the inputs, predictor, action
+chunks and deployment. Training uses local UAQuad demonstrations.

@@ -2,6 +2,8 @@
 
 以下命令从仓库根目录执行。先按根 README 构建 Docker 镜像。每个训练和导出任务使用独立的空输出目录。
 
+UAQuad 按钮任务的 `./am intact-train`、预训练权重、模型大小约束和闭环评测见[轻量 INTACT](../../../INTACT.md)。旧版图像 JEPA-ACT 的命令见 [JEPA.md](../../../JEPA.md)。
+
 ## 记录、合并、验证与重放
 
 ```bash

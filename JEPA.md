@@ -1,5 +1,16 @@
 # UAQuad PressButton 的 JEPA 上层策略
 
+本页记录旧版 `press-jepa-v2`。当前 `--pretrained` 入口见[轻量 INTACT](INTACT.md)。要复现下文的 JEPA-ACT，先取回旧版权重。
+
+```bash
+bundle=outputs/pretrained/press-jepa-v2
+mkdir -p "$bundle"
+rsync -a "tencent-231:/diff/dzp_is_sb/ambench-jax/$bundle/" "$bundle/"
+manifest="$PWD/source/ambench/ambench_jax/press-jepa-v2.sha256"
+(cd "$bundle" && sha256sum -c "$manifest")
+./am play --motion "$bundle/motion.npz" --detector "$bundle/detector.npz" --low-level "$bundle/servo.npz"
+```
+
 本页与[快速开始](README.md)配套。所有命令在项目根目录用 Bash 执行，已建好 Docker 镜像。训练与评测不要覆盖旧目录。记录和权重在 `outputs/`，不提交到 Git。
 
 ## 方法与边界
@@ -60,7 +71,7 @@ done
 
 ## 原生 MuJoCo 评测和锁定
 
-下面给出独立重做对照所需的 Bash 命令。先在本机按 [README](README.md) 取回固定版本的权重包，或训练自己的检测器和低层伺服。固定两者，使用校准的视觉目标和相同随机种子。所有回合按 4 mm 柱塞行程判成功，2,400 个控制步超时。统计包括超时回合。
+下面给出独立重做对照所需的 Bash 命令。先在本机按本页开头取回固定版本的权重包，或训练自己的检测器和低层伺服。固定两者，使用校准的视觉目标和相同随机种子。所有回合按 4 mm 柱塞行程判成功，2,400 个控制步超时。统计包括超时回合。
 
 ```bash
 runs=outputs/jepa/train
@@ -115,11 +126,13 @@ paired_motion_eval selected "$winner" final 234001 30
 
 ```bash
 ssh tencent-231 'cd /diff/dzp_is_sb/ambench-jax && bash -se' <<'REMOTE'
+bundle=outputs/pretrained/press-jepa-v2
+release=(--motion "$bundle/motion.npz" --detector "$bundle/detector.npz" --low-level "$bundle/servo.npz")
 export TMPDIR="$PWD/outputs/tmp"
 LD_PRELOAD="/usr/lib/x86_64-linux-gnu/libnvidia-ml.so.$(cat /sys/module/nvidia/version)" nvidia-smi -i 6,7
-./am --gpu 6 --matched --image crazyflow:dani-yopo eval --pretrained \
+./am --gpu 6 --matched --image crazyflow:dani-yopo eval "${release[@]}" \
   --seed 254001 --episodes 30 --out outputs/jepa/release-gpu/card6
-./am --gpu 7 --matched --image crazyflow:dani-yopo eval --pretrained \
+./am --gpu 7 --matched --image crazyflow:dani-yopo eval "${release[@]}" \
   --seed 254001 --episodes 30 --visual-randomization --saturation --drag \
   --observation-noise 0.002 --out outputs/jepa/release-gpu/card7
 REMOTE

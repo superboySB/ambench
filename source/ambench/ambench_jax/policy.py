@@ -125,12 +125,21 @@ class PressMotion(WristTracker):
     """Adapt a sampled motion to a continuously re-estimated image target."""
 
     def __init__(self, path: Path, seed: int, low_level: Path | None = None) -> None:
-        from ambench_jax_learn.jepa import FORMAT, JepaMotion
+        from ambench_jax_learn.intact import FORMAT as INTACT
+        from ambench_jax_learn.intact import IntactMotion
+        from ambench_jax_learn.jepa import FORMAT as JEPA_ACT
+        from ambench_jax_learn.jepa import JepaMotion
         from ambench_jax_learn.trajectory import MotionPolicy
 
         with np.load(path, allow_pickle=False) as snapshot:
-            self.jepa = "policy" in snapshot and snapshot["policy"].item() == FORMAT
-        self.model = JepaMotion(path) if self.jepa else MotionPolicy(path, seed)
+            policy = snapshot["policy"].item() if "policy" in snapshot else None
+        self.chunked = policy in (JEPA_ACT, INTACT)
+        if policy == INTACT:
+            self.model = IntactMotion(path)
+        elif policy == JEPA_ACT:
+            self.model = JepaMotion(path)
+        else:
+            self.model = MotionPolicy(path, seed)
         self.servo = VisualServo(low_level) if low_level else None
 
     def reset(self, env: Environment, obs: dict) -> None:
@@ -139,7 +148,7 @@ class PressMotion(WristTracker):
             self.servo.reset(env, obs)
         self.start = self.command.copy()
         self.destination = self.locate(env, obs).copy()
-        if self.jepa:
+        if self.chunked:
             from ambench_jax_learn.jepa import FRAMES
 
             self.motion = np.zeros((FRAMES, 4))
@@ -171,13 +180,13 @@ class PressMotion(WristTracker):
         if tick and tick % 12 == 0:
             self.locate(env, obs)
         self.destination += 0.035 * (self.goal - self.destination)
-        if self.jepa:
+        if self.chunked:
             last = len(self.motion) - 1
             index = min(last, tick * last // self.model.duration)
             if index >= self.next_plan:
                 self._replan(index, obs)
         progress, y, z, grip = [np.interp(tick, self.times, col) for col in self.motion.T]
-        if self.jepa:
+        if self.chunked:
             self.previous = np.array([progress, y, z, grip])
         target = self.start + progress * (self.destination - self.start) + [0.0, y, z]
         if self.servo is not None:

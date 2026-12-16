@@ -25,6 +25,7 @@ class Config:
     diffusion_steps: int = 50
     inference_steps: int = 16
     kl_weight: float = 10.0
+    visual_plan: bool = False
 
     def __post_init__(self) -> None:
         if self.policy not in ("act", "dp") or self.dim not in (8, 12):
@@ -35,6 +36,8 @@ class Config:
             raise ValueError("DP requires horizon divisible by 4 and valid DDIM steps")
         if self.image_size and self.image_size < 16:
             raise ValueError("Set image size to 0 for state only, or at least 16 for RGB")
+        if self.visual_plan and (self.policy != "dp" or not self.image_size):
+            raise ValueError("Visual planning requires DP with wrist images")
 
     @property
     def channels(self) -> int:
@@ -59,6 +62,31 @@ class Condition(nn.Module):
             coords = jnp.einsum("bnc,nd->bcd", nn.softmax(logits, axis=1), grid)
             features.extend((coords.reshape(batch, -1), logits.mean(1).reshape(batch, -1)))
         return nn.silu(nn.Dense(self.width * 2)(jnp.concatenate(features, axis=-1)))
+
+
+class VisualPlan(nn.Module):
+    """Learn image moments and an auxiliary endpoint from RGB and pose alone."""
+
+    width: int
+
+    @nn.compact
+    def __call__(self, state: Array, rgb: Array) -> Array:
+        batch, history, height, width, _ = rgb.shape
+        pixels = rgb.reshape(batch * history, -1, 3).astype(jnp.float32) / 127.5 - 1
+        # Keep tiny objects visible. Soft attention at input resolution avoids
+        # aliasing from strided convolutions and needs no camera calibration.
+        features = nn.silu(nn.Dense(16)(pixels))
+        attention = nn.softmax(8 * nn.Dense(8)(features), axis=1)
+        y, x = jnp.meshgrid(jnp.linspace(-1, 1, height), jnp.linspace(-1, 1, width), indexing="ij")
+        grid = jnp.stack([x, y, x**2, y**2], axis=-1).reshape(-1, 4)
+        moments = jnp.einsum("bnc,nd->bcd", attention, grid)
+        area = -jnp.log(jnp.sum(attention**2, axis=1))
+        image = jnp.concatenate([moments.reshape(batch, -1) * 5, area.reshape(batch, -1)], axis=-1)
+        inputs = jnp.concatenate([state.clip(-4, 4).reshape(batch, -1), image], axis=-1)
+        hidden = nn.silu(nn.Dense(2 * self.width)(inputs))
+        hidden = nn.silu(nn.Dense(2 * self.width)(hidden))
+        displacement = nn.Dense(3)(hidden)
+        return jnp.concatenate([displacement, hidden], axis=-1)
 
 
 class AttentionBlock(nn.Module):
@@ -120,12 +148,12 @@ class Residual(nn.Module):
 
 
 class Diffusion(nn.Module):
-    """Conditional 1-D U-Net predicting epsilon at each action timestep."""
+    """Conditional 1-D U-Net predicting noise or clean actions for each timestep."""
 
     cfg: Config
 
     def setup(self) -> None:
-        self.encoder = Condition(self.cfg.width)
+        self.encoder = VisualPlan(self.cfg.width) if self.cfg.visual_plan else Condition(self.cfg.width)
 
     def encode(self, obs: Array, rgb: Array) -> Array:
         return self.encoder(obs, rgb)
@@ -158,7 +186,16 @@ def alpha_bar(steps: int) -> Array:
 
 
 def loss(
-    params: dict, cfg: Config, obs: Array, rgb: Array, target: Array, mask: Array, key: Array, *, training: bool
+    params: dict,
+    cfg: Config,
+    obs: Array,
+    rgb: Array,
+    target: Array,
+    mask: Array,
+    key: Array,
+    *,
+    training: bool,
+    endpoint: Array | None = None,
 ) -> Array:
     """Return per-window losses. Validation ACT uses the zero-latent deployment path."""
     weights = {"params": params}
@@ -171,9 +208,22 @@ def loss(
         return (error * mask).sum(-1) / mask.sum(-1) + cfg.kl_weight * kl
     t_key, noise_key = jax.random.split(key)
     t = jax.random.randint(t_key, (len(obs),), 0, cfg.diffusion_steps)
+    if cfg.visual_plan != (endpoint is not None):
+        raise ValueError("Only visual planning requires endpoint supervision")
+    if cfg.visual_plan:
+        # Include near-pure noise so the network must resolve the action
+        # direction from the observations, including at the first DDIM step.
+        t = jnp.where(jnp.arange(len(obs)) % 4 == 0, cfg.diffusion_steps - 1, t)
     alpha = alpha_bar(cfg.diffusion_steps)[t, None, None]
     noise = jax.random.normal(noise_key, target.shape)
     noisy = jnp.sqrt(alpha) * target + jnp.sqrt(1 - alpha) * noise
+    if endpoint is not None:
+        model = Diffusion(cfg)
+        context = model.apply(weights, obs, rgb, method=model.encode)
+        clean = model.apply(weights, context, noisy, t, method=model.denoise)
+        return jnp.mean((clean - target) ** 2, axis=(-2, -1)) + 0.1 * jnp.mean(
+            (context[:, :3] - endpoint) ** 2, axis=-1
+        )
     pred = Diffusion(cfg).apply(weights, obs, rgb, noisy, t)
     return jnp.mean((pred - noise) ** 2, axis=(-2, -1))
 
@@ -186,12 +236,19 @@ def predict(params: dict, cfg: Config, obs: Array, rgb: Array, key: Array) -> Ar
     context = model.apply(weights, obs, rgb, method=model.encode)
     alphas = alpha_bar(cfg.diffusion_steps)
     times = jnp.arange(cfg.inference_steps - 1, -1, -1) * (cfg.diffusion_steps // cfg.inference_steps)
+    if cfg.visual_plan:
+        times = jnp.linspace(cfg.diffusion_steps - 1, 0, cfg.inference_steps).round().astype(jnp.int32)
     previous = jnp.concatenate((alphas[times[1:]], jnp.ones((1,))))
 
     def step(x: Array, inputs: tuple[Array, Array]) -> tuple[Array, None]:
         t, prev = inputs
-        eps = model.apply(weights, context, x, jnp.full((len(x),), t), method=model.denoise)
-        clean = ((x - jnp.sqrt(1 - alphas[t]) * eps) / jnp.sqrt(alphas[t])).clip(-1, 1)
+        model_output = model.apply(weights, context, x, jnp.full((len(x),), t), method=model.denoise)
+        if cfg.visual_plan:
+            clean = model_output.clip(-1, 1)
+            eps = (x - jnp.sqrt(alphas[t]) * clean) / jnp.sqrt(1 - alphas[t])
+        else:
+            eps = model_output
+            clean = ((x - jnp.sqrt(1 - alphas[t]) * eps) / jnp.sqrt(alphas[t])).clip(-1, 1)
         return jnp.sqrt(prev) * clean + jnp.sqrt(1 - prev) * eps, None
 
     initial = jax.random.normal(key, (len(obs), cfg.horizon, cfg.channels))

@@ -33,4 +33,4 @@
 
 调试时可在 `env.step()` 后查看 `info["subtasks"]`、`env.task.force`（窗面合力）、`env.task.count`（连续巡检步数），或 `env.data.joint("PlungerSlideJoint").qpos[0]`（柱塞位移）。夹持失败可对照 `env.observe()["gripper_width"]`、物体位姿与 `env.data.contact`。
 
-本次 CPU 验证中，种子 42、43、44 分别通过 106、105、103 个注册环境，共 314/318。UAHexa 的 PullLever 在 43、44 超时，UAHexa 的 TossBall 和 FAHexa MPC 的 TossBall 在 44 超时。脚本可读取目标与机构状态，且接触轨迹按机型调整。以上结果仅验证脚本闭环，学习策略需要用独立测试集和检查点另行评测。
+本次 CPU 验证中，种子 42、43、44 分别通过 106、105、105 个注册环境，共 316/318。UAHexa 的 PullLever 在 43、44 超时。投掷脚本为 UAHexa 缩短 0.17 米的飞行距离，为 FAHexa 按筐的位置调整挥臂起止点。脚本可读取目标与机构状态，且接触轨迹按机型调整。以上结果仅验证脚本闭环，学习策略需要用独立测试集和检查点另行评测。

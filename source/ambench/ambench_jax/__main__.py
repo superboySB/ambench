@@ -6,6 +6,7 @@ import argparse
 import hashlib
 import json
 from contextlib import ExitStack
+from dataclasses import replace
 from pathlib import Path
 
 import imageio.v2 as imageio
@@ -29,6 +30,8 @@ def make_player(args: argparse.Namespace) -> Player:
         from ambench_jax_learn import Policy
 
         policy = Policy(args.checkpoint, args.policy_seed)
+        if args.execute is not None:
+            policy.cfg = replace(policy.cfg, execute=args.execute)
     elif args.openpi:
         from ambench_jax_learn import OpenPIPolicy
 
@@ -106,6 +109,7 @@ def main() -> None:
     parser.add_argument("--size", type=int, default=384)
     parser.add_argument("--substeps", type=int, default=2)
     parser.add_argument("--policy-seed", type=int, default=42)
+    parser.add_argument("--execute", type=int, help="Override the number of ACT/DP actions executed before replanning")
     parser.add_argument("--low-level", type=Path, help="Track --motion waypoints with a BPTT servo checkpoint")
     parser.add_argument("--detector", type=Path, help="Use a learned wrist foreground model with --motion or --servo")
     parser.add_argument("--research-state", action="store_true", help="Original link-frame EE dataset")
@@ -141,6 +145,8 @@ def main() -> None:
         parser.error("--detector requires a visual servo or goal-conditioned motion policy")
     if args.low_level and not args.motion:
         parser.error("--low-level requires a --motion checkpoint")
+    if args.execute is not None and (not args.checkpoint or args.execute < 1):
+        parser.error("--execute requires a positive step count and an ACT/DP --checkpoint")
     if args.size < 1 or args.size > 1280 or (args.video and args.size % 2):
         parser.error("Size must be in [1, 1280], and even when saving video")
     if args.out:

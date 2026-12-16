@@ -39,13 +39,13 @@ def normalize(data: Windows, end: int, policy: str) -> dict[str, np.ndarray]:
     return stats
 
 
-def save(out: Path, step: int, cfg: Config, weights: dict, stats: dict, state: tuple, fingerprint: str) -> None:
+def save(out: Path, step: int, model: dict, weights: dict, stats: dict, state: tuple, fingerprint: str) -> None:
     """Replace complete snapshots atomically so a running evaluator can follow latest."""
     params = flatten_dict({"params": jax.device_get(weights)}, sep="/")
     payload = {
         **params,
         **stats,
-        "config": json.dumps(asdict(cfg)),
+        "config": json.dumps(model),
         "step": step,
         "fingerprint": fingerprint,
         "train_state": np.frombuffer(serialization.to_bytes(jax.device_get(state)), np.uint8),
@@ -77,6 +77,7 @@ def train(args: argparse.Namespace) -> None:
         stride=args.stride,
         inference_steps=args.inference_steps,
         kl_weight=args.kl_weight,
+        visual_plan=args.visual_plan,
     )
     n_episodes = len(data.episode_ends)
     train_count = args.train_episodes if args.train_episodes is not None else max(1, int(0.8 * n_episodes))
@@ -92,6 +93,11 @@ def train(args: argparse.Namespace) -> None:
     obs = (data.obs - stats["obs_mean"]) / stats["obs_scale"]
     target = (data.target - stats["target_mean"]) / stats["target_scale"]
     digest = hashlib.sha256()
+    endpoint = None
+    if cfg.visual_plan:
+        delta = np.repeat(data.endpoints, np.diff(np.r_[0, data.episode_ends]), axis=0) - data.obs[:, -1, :3]
+        endpoint = delta / delta[:end].std(0).clip(min=0.01)
+        digest.update(data.endpoints.tobytes())
     for array in (data.rgb, data.obs, data.frames, data.target, data.mask, data.episode_ends):
         digest.update(array.tobytes() if array.size == 0 else memoryview(np.ascontiguousarray(array)))
     run = {
@@ -108,14 +114,18 @@ def train(args: argparse.Namespace) -> None:
         "data_sha256": digest.hexdigest(),
         "epoch_steps": epoch_steps,
     }
+    # Preserve fingerprints for runs started before the optional image model.
+    if not cfg.visual_plan:
+        run["model"].pop("visual_plan")
     fingerprint = hashlib.sha256(json.dumps(run, sort_keys=True).encode()).hexdigest()
     print(json.dumps({**run, "devices": str(jax.devices())}), flush=True)
 
-    def batch(index: np.ndarray) -> tuple[np.ndarray, ...]:
-        return obs[index], data.rgb[data.frames[index]], target[index], data.mask[index]
+    def batch(index: np.ndarray) -> tuple:
+        auxiliary = None if endpoint is None else endpoint[index]
+        return obs[index], data.rgb[data.frames[index]], target[index], data.mask[index], auxiliary
 
     key, init = jax.random.split(jax.random.PRNGKey(args.seed))
-    state0, rgb0, target0, mask0 = batch(np.array([0]))
+    state0, rgb0, target0, mask0, _ = batch(np.array([0]))
     if cfg.policy == "act":
         weights = ACT(cfg).init({"params": init, "sample": key}, state0, rgb0, target0, mask0)
     else:
@@ -145,7 +155,7 @@ def train(args: argparse.Namespace) -> None:
         key, subkey = jax.random.split(key)
 
         def objective(weights: dict) -> jax.Array:
-            values = loss(weights, cfg, *inputs, subkey, training=True)
+            values = loss(weights, cfg, *inputs[:4], subkey, training=True, endpoint=inputs[4])
             return (values * valid).sum() / valid.sum()
 
         value, grad = jax.value_and_grad(objective)(params)
@@ -160,7 +170,7 @@ def train(args: argparse.Namespace) -> None:
 
     @jax.jit
     def validate(params: dict, inputs: tuple, key: jax.Array) -> jax.Array:
-        return loss(params, cfg, *inputs, key, training=False)
+        return loss(params, cfg, *inputs[:4], key, training=False, endpoint=inputs[4])
 
     recent = []
     started = time.monotonic()
@@ -195,7 +205,7 @@ def train(args: argparse.Namespace) -> None:
         if not np.isfinite(list(report.values())).all():
             raise FloatingPointError(str(report))
         if checkpoint:
-            save(args.out, step, cfg, state[2], stats, state, fingerprint)
+            save(args.out, step, run["model"], state[2], stats, state, fingerprint)
         print(json.dumps(report), flush=True)
         with (args.out / "metrics.jsonl").open("a") as file:
             file.write(json.dumps(report) + "\n")
@@ -206,6 +216,7 @@ def main() -> None:
     parser.add_argument("--dataset", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--policy", choices=("dp", "act"), required=True)
+    parser.add_argument("--visual-plan", action="store_true", help="Image DP with auxiliary endpoint supervision")
     budget = parser.add_mutually_exclusive_group()
     budget.add_argument("--steps", type=int, default=100)
     budget.add_argument("--epochs", type=int)

@@ -2,7 +2,7 @@
 
 `jax` 基于 AM-Bench `research@ca6fdc2`。在 Linux 上用 Docker 管理依赖，用 JAX、Flax、Optax 训练，用原生 MuJoCo 进行接触仿真、评测、录制和交互。主流程只需本仓库和 Docker。无需在宿主安装 Python 环境、仿真 SDK 或下载训练数据。
 
-**先看验证范围**　12 个任务族、5 种本体、106 个注册 ID。种子 42 默认脚本成功 106/106，42–44 合计 314/318。UAQuad 按钮任务从新示范训练的目标条件 DP 在 33001–33030 成功 30/30。组合像素分类器、高层 DP 和低层伺服后，在新种子 103001–103030 上成功 30/30，同批加入视觉随机化和推力限幅也成功 30/30。直接从腕部图像和本体状态预测动作的通用 DP 仍有明显退化。详见[实验记录与限制](RESULTS.md)。
+**先看验证范围**　12 个任务族、5 种本体、106 个注册 ID。种子 42 默认脚本成功 106/106，42–44 合计 316/318。UAQuad 按钮任务从新示范训练的目标条件 DP 在 33001–33030 成功 30/30。组合像素分类器、高层 DP 和低层伺服后，在新种子 103001–103030 上成功 30/30，同批加入视觉随机化和推力限幅也成功 30/30。直接从腕部图像和本体状态预测动作的通用 DP 加入辅助监督后，在 33001–33030 从 6/30 提高到 25/30，仍低于历史的 30/30。详见[实验记录与限制](RESULTS.md)。
 
 ## 1. 配置和首次运行
 
@@ -108,6 +108,31 @@ combined=(--motion "$motion" --detector "$detector" --low-level "$servo")
 ./am --gpu 0 train --dataset outputs/press-v3 --policy dp --image-size 64 \
   --batch-size 8 --steps 100 --out outputs/press-short
 ./am eval --checkpoint outputs/press-short/latest.npz --size 64 --steps 96
+```
+
+要复现增加示范终点辅助监督的图像 DP，用第 2 节采集的 `rgb100` 运行以下命令。模型直接从腕部 RGB 和本体状态预测局部动作。只在训练和离线计算验证损失时读取示范末帧的位置。推理不需要检测器、相机外参或目标真值。
+
+```bash
+train=(train --policy dp --visual-plan --dataset outputs/rgb100 --train-episodes 80
+       --image-size 64 --batch-size 64)
+./am --gpu 0 "${train[@]}" --steps 100 --out outputs/plan-short
+./am eval --checkpoint outputs/plan-short/latest.npz --size 64 --steps 100
+./am --gpu 0 "${train[@]}" --steps 40000 --save-every 5000 --log-every 1000 --out outputs/plan16
+./am python -m ambench_jax_learn.select --run outputs/plan16 \
+  --size 64 --require-eight --out outputs/plan16-select
+./am play --checkpoint outputs/plan16-select/selected.npz --size 64
+```
+
+筛选程序先用 23001–23010 评估 8 份快照，保存选中模型的摘要，再用 33001–33030 做终评。直接查看 `outputs/plan16-select/results.json` 中的 `summary` 和逐轮记录。用 `--size 64` 匹配训练图像，避免默认的 384 像素渲染再缩放改变小物体的边缘。
+
+用 `--execute` 可在评测、录制或 GUI 中覆盖每次执行的动作数。数值应在 1 和模型预测长度之间，省略时使用训练配置。以下对照保持权重不变，将重新规划间隔从 0.4 秒改为 0.6 秒。
+
+```bash
+for k in 8 12; do
+  ./am eval --checkpoint outputs/plan16-select/selected.npz --size 64 --execute "$k" \
+    --seed 113001 --episodes 30 --out "outputs/plan16-execute-$k"
+done
+./am play --checkpoint outputs/plan16-select/selected.npz --size 64 --execute 12
 ```
 
 [学习与数据手册](source/ambench_learn/ambench_jax_learn/README.md)包含 ACT、DP 的完整命令、恢复训练、筛选快照、LeRobot v3 合并和验证、UMI Zarr 转换、20 Hz v2.1 导出、π₀ 和 π₀.₅ 多任务训练与单任务微调、HTTP 与 WebSocket 推理。OpenPI 需要单独的 Docker 镜像、固定的 `ext/openpi`、基础权重和词表。只在需要该镜像时运行 `git submodule update --init ext/openpi`。主流程不需要初始化子模块。

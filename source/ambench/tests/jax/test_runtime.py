@@ -174,3 +174,13 @@ def test_low_level_requires_motion(monkeypatch: pytest.MonkeyPatch, capsys: pyte
         main()
     assert exc.value.code == 2
     assert "--low-level requires a --motion" in capsys.readouterr().err
+
+
+def test_action_horizon_override_requires_checkpoint(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    monkeypatch.setattr("sys.argv", ["am", "eval", "--execute", "12"])
+    with pytest.raises(SystemExit) as exc:
+        main()
+    assert exc.value.code == 2
+    assert "--execute requires" in capsys.readouterr().err

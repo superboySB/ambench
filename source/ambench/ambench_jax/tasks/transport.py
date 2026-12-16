@@ -53,6 +53,13 @@ class TossBall(Task):
             # Hold before accelerating to let the pitch settle. Release
             # while the base still carries forward momentum.
             start = self.target + [-1.30, 0.0, 1.30]
+            # Compensate for shorter throws on the hexa arms. UAHexa needs
+            # less flight distance throughout the workspace. On FAHexa the
+            # arm starts more folded at near bins, reducing release speed.
+            if self.robot == "UAHexa":
+                start[0] += 0.17
+            elif self.robot == "FAHexa":
+                start[0] += 0.42 * max(0.0, 2.45 - self.target[0])
             end = start + [0.70, 0.0, 0.12]
             plan.add(450, start, -1)
             plan.add(590, start, -1)

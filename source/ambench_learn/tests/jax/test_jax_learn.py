@@ -92,6 +92,7 @@ def test_windows_and_split(tmp_path: Path) -> None:
         np.savez(tmp_path / f"episode_{episode}.npz", state=state, action=action, rgb=rgb)
     dp = Windows.read(tmp_path, "dp", 16, 2, 4)
     np.testing.assert_equal(dp.episode_ends, [6, 12])
+    np.testing.assert_allclose(dp.endpoints[:, 0], [2.11, 10.11])
     np.testing.assert_equal(dp.frames[6], [12, 12])
     np.testing.assert_equal(dp.frames[10], [14, 16])
     np.testing.assert_allclose(dp.target[0, :, 0], [0.01, 0.03, 0.05, 0.07], atol=1e-6)
@@ -137,9 +138,11 @@ def test_lerobot_parquet(tmp_path: Path) -> None:
     np.testing.assert_array_equal(samples[1][2], rgb)
 
 
-@pytest.mark.parametrize(("family", "dim", "size"), [("dp", 8, 16), ("act", 12, 0)])
+@pytest.mark.parametrize(
+    ("family", "dim", "size", "visual_plan"), [("dp", 8, 16, False), ("act", 12, 0, False), ("dp", 12, 16, True)]
+)
 def test_train_reload_and_replan(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, family: str, dim: int, size: int
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, family: str, dim: int, size: int, visual_plan: bool
 ) -> None:
     for index in range(2):
         state, action, rgb = make_episode(12, dim, index)
@@ -172,9 +175,12 @@ def test_train_reload_and_replan(
         "--inference-steps",
         "3",
     ]
+    if visual_plan:
+        cli.append("--visual-plan")
     monkeypatch.setattr(sys, "argv", cli)
     main()
     model = Policy(out / "latest.npz")
+    assert model.cfg.visual_plan == visual_plan
     assert model.step == 2
     assert model.needs_rgb == bool(size)
 

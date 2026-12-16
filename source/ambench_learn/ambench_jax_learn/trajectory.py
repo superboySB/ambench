@@ -25,6 +25,7 @@ from .models import ACT, Diffusion, loss, predict
 @dataclass(frozen=True)
 class MotionConfig:
     policy: str = "dp"
+    visual_plan: bool = False
     width: int = 32
     horizon: int = 64
     channels: int = 4

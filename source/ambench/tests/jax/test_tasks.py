@@ -40,6 +40,16 @@ def test_expert_episode(family: str) -> None:
     env.close()
 
 
+@pytest.mark.parametrize("profile", ["UAHexa-Abs-PID", "FAHexa-Abs-MPC"])
+def test_hexa_throw_reaches_bin(profile: str) -> None:
+    with Environment(f"TossBall-Am-{profile}-Direct-v0") as env:
+        env.reset(seed=44)
+        while not env.ended:
+            _, _, success, timeout, info = env.step(env.expert())
+        assert success and not timeout
+        assert info["subtasks"] == {"ball_released": True, "ball_delivered": True}
+
+
 def test_button_requires_four_mm_travel() -> None:
     env = Environment("PressButton-Am-UAQuad-Abs-PID-Direct-v0")
     env.reset(seed=31)

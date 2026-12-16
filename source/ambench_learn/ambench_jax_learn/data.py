@@ -209,10 +209,12 @@ class Windows:
     target: np.ndarray
     mask: np.ndarray
     episode_ends: np.ndarray
+    endpoints: np.ndarray
 
     @classmethod
     def read(cls, root: Path, policy: str, size: int, stride: int, horizon: int) -> Windows:
         observations, frames, images, targets, masks, lengths = [], [], [], [], [], []
+        endpoints = []
         offset = 0
         for episode, (state, action, rgb) in enumerate(episodes(root, size)):
             n = len(state)
@@ -248,6 +250,7 @@ class Windows:
             masks.append(mask)
             targets.append(relative(state[t], action[steps.clip(max=n - 1)], six_d=policy == "dp"))
             lengths.append(len(t))
+            endpoints.append(state[-1, :3].copy())
             offset += n
         return cls(
             np.concatenate(observations),
@@ -256,4 +259,5 @@ class Windows:
             np.concatenate(targets),
             np.concatenate(masks),
             np.cumsum(lengths),
+            np.stack(endpoints),
         )

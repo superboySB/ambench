@@ -2,7 +2,7 @@
 
 `jax` 基于 AM-Bench `research@ca6fdc2`。在 Linux 上用 Docker 管理依赖，用 JAX、Flax、Optax 训练，用原生 MuJoCo 进行接触仿真、评测、录制和交互。主流程只需本仓库和 Docker。无需在宿主安装 Python 环境、仿真 SDK 或下载训练数据。
 
-**先看验证范围**　12 个任务族、5 种本体、106 个注册 ID。种子 42 默认脚本成功 106/106，42–44 合计 314/318。UAQuad 按钮任务从新示范训练的目标条件 DP 在 33001–33030 成功 30/30。使用历史图像训练的通用 DP 在新画面上存在明显退化。请区分脚本、专用策略和通用视觉策略，详见[实验记录与限制](RESULTS.md)。
+**先看验证范围**　12 个任务族、5 种本体、106 个注册 ID。种子 42 默认脚本成功 106/106，42–44 合计 314/318。UAQuad 按钮任务从新示范训练的目标条件 DP 在 33001–33030 成功 30/30。组合像素分类器、高层 DP 和低层伺服后，在新种子 103001–103030 上成功 30/30，同批加入视觉随机化和推力限幅也成功 30/30。直接从腕部图像和本体状态预测动作的通用 DP 仍有明显退化。详见[实验记录与限制](RESULTS.md)。
 
 ## 1. 配置和首次运行
 
@@ -66,6 +66,36 @@ model=outputs/native-long/motion-20000.npz
 ./am play --servo outputs/servo-long/servo-10000.npz
 ```
 
+### 可选的学习式检测与高低层联合推理
+
+用带图示范训练像素分类器，替代红色阈值。训练时把示范终点投影到之前的腕部画面，按远近采样前景和背景。使用相机标定固定、动作以夹持中心为基准的原生示范。直接混用历史连杆坐标会造成投影偏差。下列 `rgb100` 还可用于[通用图像策略长训](RESULTS.md)。
+
+```bash
+./am record --seed 10001 --episodes 100 --size 64 --out outputs/rgb100
+./am python -m ambench_jax_learn.detector --dataset outputs/rgb100 --out outputs/learned-mask
+
+motion=outputs/native-long/motion-20000.npz
+detector=outputs/learned-mask/detector.npz
+servo=outputs/servo-long/servo-10000.npz
+./am eval --motion "$motion" --detector "$detector" \
+  --seed 83001 --episodes 30 --out outputs/motion-detector
+
+# Bash 数组供评测和 GUI 复用
+combined=(--motion "$motion" --detector "$detector" --low-level "$servo")
+./am eval "${combined[@]}" --seed 23001 --episodes 10 --out outputs/combined-check
+./am eval "${combined[@]}" --seed 33001 --episodes 30 --out outputs/combined-filtered
+./am eval "${combined[@]}" --seed 103001 --episodes 30 --out outputs/combined-fresh
+./am eval "${combined[@]}" --seed 103001 --episodes 30 --visual-randomization --saturation \
+  --out outputs/combined-stress
+./am play "${combined[@]}" --seed 103001
+```
+
+以上命令复用本节的长训结果。[实测组合](RESULTS.md)使用本机独立训练的 `outputs/docker-long/motion-20000.npz`。要对照该次实验，把第 2 节 20,000 步 DP 训练命令的输出目录改为 `outputs/docker-long`，并在构造数组前修改 `motion`。对照 `results.json` 的 `summary` 中的 `sha256`、`detector_sha256` 和 `low_level_sha256`，可核实三份权重。
+
+- `--detector` 可配合 `--motion` 或独立的 `--servo`。启用分类器时，定位器在深度拟合中降低远处小轮廓的权重。省略时沿用红色阈值和未加权拟合。
+- `--low-level` 需要 `--motion`。高层给出移动航点和夹爪命令，低层 BPTT 网络每秒更新 10 次速度和加速度残差。跟踪移动航点时，速度取 35% 新预测和 65% 上次速度，按 120 Hz 积分。省略低层模型时直接平滑航点指令。
+- 这三个模型分别训练。组合策略仍依赖相机标定和显式定位，成功率只适用于 UAQuad 按钮专用流程。下节通用图像 DP 的输入和训练目标不同。
+
 ## 3. 通用图像模仿学习与远程大模型
 
 通用模型用 `--checkpoint`，接受腕部 RGB 和本体状态。可先小规模训练验证安装。正式实验应重新采集完整训练集，改用空输出目录。默认模型预测 16 步、执行 8 步，按 20 Hz 规划、120 Hz 应用。`record` 和 `play` 加 `--base-rgb` 可以同步录制基座与腕部画面，主模型只用腕部画面。
@@ -78,15 +108,6 @@ model=outputs/native-long/motion-20000.npz
 ./am --gpu 0 train --dataset outputs/press-v3 --policy dp --image-size 64 \
   --batch-size 8 --steps 100 --out outputs/press-short
 ./am eval --checkpoint outputs/press-short/latest.npz --size 64 --steps 96
-```
-
-也可以用完整 RGB 示范给第 2 节的专用策略训练像素分类器，替代红色阈值。它将示范终点投影到之前的相机画面，按远近采样背景和前景。训练使用标定固定的原生工具坐标示范，不能直接混入历史连杆示范。以下目录可复用于[通用模型的长训](RESULTS.md)。
-
-```bash
-./am record --seed 10001 --episodes 100 --size 64 --out outputs/rgb100
-./am python -m ambench_jax_learn.detector --dataset outputs/rgb100 --out outputs/learned-mask
-./am eval --motion outputs/native-long/motion-20000.npz --detector outputs/learned-mask/detector.npz \
-  --seed 73001 --episodes 30 --out outputs/learned-mask-eval
 ```
 
 [学习与数据手册](source/ambench_learn/ambench_jax_learn/README.md)包含 ACT、DP 的完整命令、恢复训练、筛选快照、LeRobot v3 合并和验证、UMI Zarr 转换、20 Hz v2.1 导出、π₀ 和 π₀.₅ 多任务训练与单任务微调、HTTP 与 WebSocket 推理。OpenPI 需要单独的 Docker 镜像、固定的 `ext/openpi`、基础权重和词表。只在需要该镜像时运行 `git submodule update --init ext/openpi`。主流程不需要初始化子模块。

@@ -24,7 +24,7 @@ def make_player(args: argparse.Namespace) -> Player:
     if args.servo:
         policy = VisualServo(args.servo)
     elif args.motion:
-        policy = PressMotion(args.motion, args.policy_seed)
+        policy = PressMotion(args.motion, args.policy_seed, args.low_level)
     elif args.checkpoint:
         from ambench_jax_learn import Policy
 
@@ -106,6 +106,7 @@ def main() -> None:
     parser.add_argument("--size", type=int, default=384)
     parser.add_argument("--substeps", type=int, default=2)
     parser.add_argument("--policy-seed", type=int, default=42)
+    parser.add_argument("--low-level", type=Path, help="Track --motion waypoints with a BPTT servo checkpoint")
     parser.add_argument("--detector", type=Path, help="Use a learned wrist foreground model with --motion or --servo")
     parser.add_argument("--research-state", action="store_true", help="Original link-frame EE dataset")
     parser.add_argument("--prompt", help="Override the task's default language instruction")
@@ -138,6 +139,8 @@ def main() -> None:
         parser.error("A single policy cannot serve all action layouts. Use eval --task with a compatible policy.")
     if args.detector and not (args.motion or args.servo):
         parser.error("--detector requires a visual servo or goal-conditioned motion policy")
+    if args.low_level and not args.motion:
+        parser.error("--low-level requires a --motion checkpoint")
     if args.size < 1 or args.size > 1280 or (args.video and args.size % 2):
         parser.error("Size must be in [1, 1280], and even when saving video")
     if args.out:
@@ -195,6 +198,8 @@ def main() -> None:
             summary["sha256"] = hashlib.sha256(Path(checkpoint).read_bytes()).hexdigest()
         if args.detector:
             summary["detector_sha256"] = hashlib.sha256(args.detector.read_bytes()).hexdigest()
+        if args.low_level:
+            summary["low_level_sha256"] = hashlib.sha256(args.low_level.read_bytes()).hexdigest()
         report = dict(config=vars(args), summary=summary, results=results)
         (args.out / "results.json").write_text(json.dumps(report, default=str, indent=2) + "\n")
 

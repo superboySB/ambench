@@ -66,7 +66,16 @@ class WristTracker:
         x = rays[:, 0]
         if np.ptp(x) > 0.35 and np.ptp(rays[:, 5]) > 0.25:
             design = np.column_stack((np.ones(len(rays)), -rays[:, 5]))
-            depth = float(np.linalg.lstsq(design, x, rcond=None)[0][0])
+            # With pixel-classifier contours, a one-pixel boundary error gets
+            # amplified as 1/radius² in inverse scale. Whiten those residuals
+            # so small distant detections cannot dominate the depth intercept.
+            if self.mask is not None:
+                weights = 1.0 / np.maximum(np.abs(rays[:, 5]), 1.0) ** 2
+                design = design * weights[:, None]
+                x_fit = x * weights
+            else:
+                x_fit = x
+            depth = float(np.linalg.lstsq(design, x_fit, rcond=None)[0][0])
         else:
             depth = 1.935
         depth = np.clip(depth, 1.65, 2.23)
@@ -87,40 +96,56 @@ class VisualServo(WristTracker):
             self.step = int(snapshot["step"])
         self.control = jax.jit(control)
 
-    def act(self, env: Environment, obs: dict) -> tuple[np.ndarray, np.ndarray]:
-        if (env.steps - self.start_tick) % 12 == 0:
-            self.locate(env, obs)
+    def track(
+        self, tick: int, target: np.ndarray, obs: dict, grip: float, *, moving: bool = False
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Track a visual goal or a learned waypoint with the same 10 Hz velocity and residual heads."""
+        if tick % 12 == 0:
             v, correction = self.control(
-                self.params, self.goal - self.command, obs["ee_pos"] - self.command, self.velocity
+                self.params, target - self.command, obs["ee_pos"] - self.command, self.velocity
             )
-            self.velocity = np.asarray(v)
+            # The servo trained on fixed targets can reverse direction at
+            # every waypoint update. Dampen that mode before integrating.
+            self.velocity = 0.35 * np.asarray(v) + 0.65 * self.velocity if moving else np.asarray(v)
             self.residual = np.asarray(correction)
         self.command += self.velocity / HZ
-        return np.r_[self.command, 1.0, 0.0, 0.0, 0.0, -1.0], self.residual
+        return np.r_[self.command, 1.0, 0.0, 0.0, 0.0, grip], self.residual
+
+    def act(self, env: Environment, obs: dict) -> tuple[np.ndarray, np.ndarray]:
+        tick = env.steps - self.start_tick
+        if tick % 12 == 0:
+            self.locate(env, obs)
+        return self.track(tick, self.goal, obs, -1.0)
 
 
 class PressMotion(WristTracker):
     """Adapt a sampled motion to a continuously re-estimated image target."""
 
-    def __init__(self, path: Path, seed: int) -> None:
+    def __init__(self, path: Path, seed: int, low_level: Path | None = None) -> None:
         from ambench_jax_learn.trajectory import MotionPolicy
 
         self.model = MotionPolicy(path, seed)
+        self.servo = VisualServo(low_level) if low_level else None
 
     def reset(self, env: Environment, obs: dict) -> None:
         super().reset(env, obs)
+        if self.servo is not None:
+            self.servo.reset(env, obs)
         self.start = self.command.copy()
         self.destination = self.locate(env, obs).copy()
         self.motion = self.model.sample(self.destination - self.start)
+        self.motion[:, -1] = np.clip(self.motion[:, -1], -1.0, 1.0)
         self.times = np.linspace(0, self.model.duration, len(self.motion))
 
-    def act(self, env: Environment, obs: dict) -> tuple[np.ndarray, None]:
+    def act(self, env: Environment, obs: dict) -> tuple[np.ndarray, np.ndarray | None]:
         tick = env.steps - self.start_tick
         if tick and tick % 12 == 0:
             self.locate(env, obs)
         self.destination += 0.035 * (self.goal - self.destination)
         progress, y, z, grip = [np.interp(tick, self.times, col) for col in self.motion.T]
         target = self.start + progress * (self.destination - self.start) + [0.0, y, z]
+        if self.servo is not None:
+            return self.servo.track(tick, target, obs, grip, moving=True)
         self.command += 0.12 * (target - self.command)
         return np.r_[self.command, 1.0, 0.0, 0.0, 0.0, grip], None
 
